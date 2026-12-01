@@ -60,6 +60,7 @@ actor_rollout_ref:
     use_multi_turn_response_mask: False # True for Multi-Turn Tool RL
     optim:
       lr: 1e-6
+      foreach: null
       lr_warmup_steps_ratio: 0.  # the total steps will be injected during runtime
       min_lr_ratio: null   # only useful for warmup with cosine
       warmup_style: constant  # select from constant/cosine
