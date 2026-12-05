@@ -36,7 +36,7 @@ from typing import List, Dict
 from copy import deepcopy
 from tqdm import tqdm, trange
 from contextlib import contextmanager
-from omegaconf import DictConfig
+from omegaconf import DictConfig, ListConfig, OmegaConf
 import torch
 import torch.distributed
 import zmq
@@ -46,8 +46,8 @@ from torch import nn
 from typing import Any, Union
 from verl import DataProto
 from verl.workers.rollout.base import BaseRollout
-from .crop_credit import ANSWER_REQUEST, CropCreditScorer, correct_option, random_crop_boxes
-from .function_tools import prepare_grounding_inputs_multi_turn, crop_image, get_valid_mask
+from .crop_credit import ANSWER_REQUEST, CropCreditScorer, correct_option, random_crop_boxes, rollout_request_seed
+from .function_tools import prepare_grounding_inputs_multi_turn, crop_image, get_valid_mask, parse_grounding_call
 from vllm.distributed import parallel_state as vllm_ps
 from vllm import LLM, SamplingParams
 from verl.third_party.vllm import vllm_version
@@ -402,9 +402,21 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
         assert model_hf_config.max_position_embeddings >= config.prompt_length + config.response_length, \
             "model context length should be greater than total sequence length"
 
+        supported_sampling_params = SamplingParams()
+        sampling_kwargs = {}
+        for key, value in config.items():
+            if hasattr(supported_sampling_params, key):
+                sampling_kwargs[key] = OmegaConf.to_container(value, resolve=True) if isinstance(value, (ListConfig, DictConfig)) else value
+        # The rollout expands trajectories itself and calls vLLM once per turn.
+        sampling_kwargs.update(n=1, logprobs=0, max_tokens=config.response_length, detokenize=True,
+                               stop=['</grounding>'], include_stop_str_in_output=True)
+        self.sampling_params = SamplingParams(**sampling_kwargs)
+        self.greedy_sampling_params = SamplingParams(**dict(sampling_kwargs, temperature=0, top_p=1.0, top_k=-1))
+
+        use_sleep_mode = kwargs.pop('use_vllm_sleep', True)
         self.inference_engine = LLM(
             model=model_path,
-            enable_sleep_mode=True,
+            enable_sleep_mode=use_sleep_mode,
             tensor_parallel_size=tensor_parallel_size,
             distributed_executor_backend="external_launcher",
             dtype=config.dtype,
@@ -420,26 +432,13 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
             limit_mm_per_prompt=self.config.get('limit_mm_per_prompt', {'image': 1}),
         )
 
+        if config.get('crop_credit_probes', 0) and not type(self.inference_engine.llm_engine).__module__.startswith('vllm.v1.'):
+            raise ValueError('Crop credit probes require vLLM V1 raw output log probabilities')
+
         # Offload vllm model to reduce peak memory usage
-        self.inference_engine.sleep(level=1)
+        if use_sleep_mode:
+            self.inference_engine.sleep(level=1)
 
-        kwargs = dict(
-            n=1,
-            logprobs=0,  # can be set to 0 and let actor to recompute
-            max_tokens=config.response_length,
-        )
-
-        # # we may detokenize the result all together later
-        if vllm_version != '0.3.1':
-            kwargs['detokenize'] = False
-
-        # supporting adding any sampling params from the config file
-        for k in config.keys():
-            if hasattr(SamplingParams(), str(k)):
-                kwargs[k] = config.get(k)
-
-        print(f"kwargs: {kwargs}")
-        self.sampling_params = SamplingParams(**kwargs)
         self.pad_token_id = tokenizer.pad_token_id
         self.max_generation_round = self.config.get('max_generation_round', 1)
         self.use_raw_image = self.config.use_raw_image
@@ -451,22 +450,6 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
         self.multi_turn_prompt_type = self.config.multi_turn_prompt_type
         self.max_pixels = self.config.max_pixels
         self.min_pixels = self.config.min_pixels
-
-    @contextmanager
-    def update_sampling_params(self, **kwargs):
-        # update sampling params
-        old_sampling_params_args = {}
-        if kwargs:
-            for key, value in kwargs.items():
-                if hasattr(self.sampling_params, key):
-                    old_value = getattr(self.sampling_params, key)
-                    old_sampling_params_args[key] = old_value
-                    setattr(self.sampling_params, key, value)
-        yield
-        # roll back to previous sampling params
-        # if len(old_sampling_params_args):
-        for key, value in old_sampling_params_args.items():
-            setattr(self.sampling_params, key, value)
 
     def load_image(self, image_path):
         max_retries = 5
@@ -506,7 +489,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                 file_name = f"observation_{turn_idx}_resized_image.jpg"
             resize_image.save(os.path.join(save_directory, file_name))
 
-    def vllm_inference(self, idx_to_gen):
+    def vllm_inference(self, idx_to_gen, do_sample=True, request_seeds=None):
         response = [] # list of tuple, B'*R, valid(no-pad) response_ids with unequal length
         vllm_infer_bs = self.config.vllm_infer_batch_size
         n_batches = (len(idx_to_gen) - 1) // vllm_infer_bs + 1
@@ -517,14 +500,18 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
             start_idx = batch_idx * vllm_infer_bs
             end_idx = (batch_idx + 1) * vllm_infer_bs
             idx_to_gen_i = idx_to_gen[start_idx:end_idx]
-            with self.update_sampling_params(n=1, stop='</grounding>', detokenize=True, include_stop_str_in_output=True):  # TODO: for validate, do_sample=False
-                outputs = self.inference_engine.generate(
-                    prompts=idx_to_gen_i,  # list of dict
-                    sampling_params=self.sampling_params,
-                    use_tqdm=False
-                )
-                import gc
-                gc.collect()
+            sampling_params = self.sampling_params if do_sample else self.greedy_sampling_params
+            if request_seeds is not None:
+                sampling_params = [sampling_params.clone() for _ in idx_to_gen_i]
+                for params, seed in zip(sampling_params, request_seeds[start_idx:end_idx]):
+                    params.seed = seed
+            outputs = self.inference_engine.generate(
+                prompts=idx_to_gen_i,  # list of dict
+                sampling_params=sampling_params,
+                use_tqdm=False
+            )
+            import gc
+            gc.collect()
 
             for output in outputs:
                 for sample_id in range(len(output.outputs)):
@@ -602,7 +589,10 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                 patch = process_image(original_image.crop(box), max_pixels=self.max_pixels, min_pixels=self.min_pixels)
                 branches.append({'prompt_token_ids': observed_ids, 'multi_modal_data': {'image': earlier_images + [patch]}})
 
+            started = time.perf_counter()
             scores = scorer.score(branches, gold_index)
+            call['probe_seconds'] = time.perf_counter() - started
+            call['probe_conditions'] = len(branches)
             if scores is None:
                 call['probe_status'] = 'invalid_logprobs'
                 continue
@@ -624,8 +614,10 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
             first_round_prompt_length = prefix_prompt_lengths[i_]
             # Repeat <|image_pad|> token id for modeling_qwen2vl
             generation_response_ids = vllm_inputs[i_]['prompt_token_ids'][first_round_prompt_length:]
-            processed_image_inputs = self.processor.image_processor(vllm_inputs[i_]['multi_modal_data']['image'][1:], return_tensors='pt')    # NOTE: The fisrt image is the original image, here we only take the resized image into account
-            image_grid_thws = processed_image_inputs['image_grid_thw']
+            crop_views = vllm_inputs[i_]['multi_modal_data']['image'][1:]
+            image_grid_thws = ()
+            if crop_views:
+                image_grid_thws = self.processor.image_processor(crop_views, return_tensors='pt')['image_grid_thw']
             all_response_masks = torch.cat(multi_turn_response_mask[i_][1:], dim=0).tolist()
             calls = crop_calls[i_] if crop_calls is not None else ()
             parameter_positions = [call['parameter_token_positions'] for call in calls]
@@ -727,15 +719,6 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
             raise RuntimeError('vllm sharding manager is not work properly.')
 
         do_sample = prompts.meta_info.get('do_sample', True)
-        if not do_sample:
-            kwargs = {
-                'best_of': 1,
-                'top_p': 1.0,
-                'top_k': -1,
-                'min_p': 0.0,
-                'temperature': 0,
-                'n': 1  # if greedy, only 1 response
-            }
         
         is_validate = prompts.meta_info.get('validate', False)
         if is_validate:
@@ -828,17 +811,29 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
         # indices_list = []
         exceed_indices = []
         use_countercredit = prompts.meta_info.get('countercredit', False)
+        replay_states = [[] for _ in to_generate] if prompts.meta_info.get('record_replay') else None
         with tqdm(total=worker_trajs_count, desc="Worker Rollout Progress", unit="task") as pbar:
             current_iteration = 0
             while current_iteration < max_iterations and len(to_generate) > 0:
                 # Prepare prompts to generation
                 idx_to_gen = [] # list of vllm_inputs, at first the length is B'*R
                 for i in to_generate:
+                    if replay_states is not None:
+                        replay_states[i].append({
+                            'prompt_length': len(vllm_inputs[i]['prompt_token_ids']),
+                            'observation_count': len(vllm_inputs[i]['multi_modal_data']['image']),
+                        })
                     idx_to_gen.append(vllm_inputs[i])
                 print(f"[Round #{current_iteration} Rollout START] For THIS round, We hava {len(idx_to_gen)} trajs to complete ...")
 
                 # users can customize different sampling_params at different run
-                response = self.vllm_inference(idx_to_gen)
+                request_seeds = None
+                if do_sample and self.sampling_params.seed is not None:
+                    request_seeds = [rollout_request_seed(
+                        self.sampling_params.seed, prompts.meta_info.get('rollout_step', 0),
+                        data_source_list[i], doc_id_list[i], current_iteration,
+                    ) for i in to_generate]
+                response = self.vllm_inference(idx_to_gen, do_sample=do_sample, request_seeds=request_seeds)
                 
                 # attach model responses to vllm_inputs
                 assert len(to_generate) == len(response)
@@ -898,13 +893,9 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                         crop_call['status'] = 'failed'
                         error_info = None
                         try:
-                            pattern = ".*<grounding>{\"bbox_2d\": (.*),.*\"source\": [\',\"](.*)[\',\"]}</grounding>"
-                            match = re.match(pattern, decoded_resp_, re.DOTALL)
-                            bbox, source = match.group(1), match.group(2)
-                            json_objects = [{"bbox_2d": eval(bbox), "source": source}]
-                            crop_call['source'] = source
-                            crop_call['bbox_2d'] = json_objects[0]['bbox_2d']
-                            tool_type, args = prepare_grounding_inputs_multi_turn(json_objects, observations_list[i_gen], image_size_used_list[i_gen], use_relative_coordinates=self.config.use_relative_coordinates)
+                            action, match = parse_grounding_call(decoded_resp_)
+                            crop_call.update(action)
+                            tool_type, args = prepare_grounding_inputs_multi_turn([action], observations_list[i_gen], image_size_used_list[i_gen], use_relative_coordinates=self.config.use_relative_coordinates)
                         except Exception as e:
                             print(str(e))
                             error_info = str(e)
@@ -1080,7 +1071,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
 
                         image_token_num = self.calculate_image_token_num(resized_image)
                         context_lengths[i_gen_] += len(next_turn_prompt_ids) + image_token_num - 1
-                        if probe_contexts is not None:
+                        if probe_contexts is not None or replay_states is not None:
                             query = id_tool_query_mapping[str(i_gen_)]
                             source_image, (x0, y0, x1, y1) = query['args']
                             source_index = next(i for i, image in enumerate(observations_list[i_gen_]) if image is source_image)
@@ -1089,6 +1080,9 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                                  if earlier['observation_index'] == source_index), (0, 0),
                             )
                             crop_call['original_bbox'] = [origin_x + x0, origin_y + y0, origin_x + x1, origin_y + y1]
+                        if replay_states is not None:
+                            crop_call['call_end'] = len(vllm_inputs[i_gen_]['prompt_token_ids']) - len(next_turn_prompt_ids)
+                        if probe_contexts is not None:
                             turn_start, reasoning_ids = probe_prefixes[i_gen_]
                             raw_length = len(vllm_inputs[i_gen_]['prompt_token_ids'])
                             probe_contexts[i_gen_].append((crop_call, turn_start, raw_length - len(next_turn_prompt_ids),
@@ -1132,7 +1126,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
         )
         if probe_contexts is not None and any(probe_contexts):
             scorer = CropCreditScorer(self.tokenizer, self.inference_engine,
-                                     SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=0, detokenize=False),
+                                     SamplingParams(temperature=0, max_tokens=1, logprobs=0, detokenize=False),
                                      self.config.vllm_infer_batch_size)
             for index, contexts in enumerate(probe_contexts):
                 if not contexts:
@@ -1147,6 +1141,11 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
         for index, calls in enumerate(crop_calls):
             crop_call_batch[index] = calls
         non_tensor_batch['crop_calls'] = crop_call_batch
+        if replay_states is not None:
+            replay_batch = np.empty(batch_size, dtype=object)
+            for index, states in enumerate(replay_states):
+                replay_batch[index] = {'prompt_token_ids': vllm_inputs[index]['prompt_token_ids'], 'states': states}
+            non_tensor_batch['replay'] = replay_batch
 
         # NOTE: We repeat 'multi_modal_data'
         if 'multi_modal_data' in vllm_inputs[0]:

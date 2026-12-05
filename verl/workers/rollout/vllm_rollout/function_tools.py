@@ -1,9 +1,19 @@
 import os
 import io
 import re
+from ast import literal_eval
 import torch
 import numpy as np
 from PIL import Image
+
+
+def parse_grounding_call(response):
+    pattern = r'.*<grounding>{"bbox_2d": (.*),.*"source": [\'"](.*)[\'"]}</grounding>'
+    match = re.match(pattern, response, re.DOTALL)
+    if match is None:
+        raise ValueError('The response does not contain a grounding call in the required format')
+    bbox, source = match.groups()
+    return {"bbox_2d": literal_eval(bbox), "source": source}, match
 
 def crop_image(image: Image.Image, coordinates: list, image_size_used: list, resize: int=4, save_path=None):
     # Resize the image
