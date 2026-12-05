@@ -534,7 +534,36 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                     response.append(filtered_token_ids)
         return response
 
-    def post_process(self, prefix_prompt_lengths, vllm_inputs, multi_turn_response_mask, idx, attention_mask, position_ids, input_prompt_generation_mask):
+    def _crop_parameter_positions(self, response_ids, decoded_response, grounding_match):
+        """Locate the coordinate values and source in the actual sampled tokens."""
+        bbox_start = grounding_match.start(1)
+        coordinate_pattern = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+        spans = [(bbox_start + value.start(), bbox_start + value.end())
+                 for value in re.finditer(coordinate_pattern, grounding_match.group(1))]
+        if len(spans) != 4:
+            return []
+        spans.append(grounding_match.span(2))
+
+        # The crop parameters are ASCII. Walk back from the end of the sampled
+        # turn so that the reasoning text can contain multi-byte characters.
+        positions = []
+        end = len(decoded_response)
+        for index in range(len(response_ids) - 1, -1, -1):
+            piece = self.tokenizer.decode([response_ids[index]], skip_special_tokens=True)
+            if not piece:
+                continue
+            start = end - len(piece)
+            if start < 0 or decoded_response[start:end] != piece:
+                return []
+            if any(start < span_end and span_start < end for span_start, span_end in spans):
+                positions.append(index)
+            if start <= spans[0][0]:
+                return positions[::-1]
+            end = start
+        return []
+
+    def post_process(self, prefix_prompt_lengths, vllm_inputs, multi_turn_response_mask, idx, attention_mask, position_ids,
+                     input_prompt_generation_mask, crop_calls=None):
 
         # re-build response
         response = [] # B'*R, torch.Tensors with unequal lengths
@@ -547,6 +576,8 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
             processed_image_inputs = self.processor.image_processor(vllm_inputs[i_]['multi_modal_data']['image'][1:], return_tensors='pt')    # NOTE: The fisrt image is the original image, here we only take the resized image into account
             image_grid_thws = processed_image_inputs['image_grid_thw']
             all_response_masks = torch.cat(multi_turn_response_mask[i_][1:], dim=0).tolist()
+            calls = crop_calls[i_] if crop_calls is not None else ()
+            parameter_positions = [call['parameter_token_positions'] for call in calls]
             
             assert len(generation_response_ids) == len(all_response_masks)
             # print(f"len(generation_response_ids): {len(generation_response_ids)}, len(all_response_masks): {len(all_response_masks)}")
@@ -559,8 +590,20 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                 generation_response_ids[image_pad_token_pos : image_pad_token_pos + 1] = [magic_num] * image_pad_token_repeat_num
                 # update all_response_masks
                 all_response_masks[image_pad_token_pos : image_pad_token_pos + 1] = [0] * image_pad_token_repeat_num
+                shift = int(image_pad_token_repeat_num) - 1
+                parameter_positions = [
+                    [position + shift if position > image_pad_token_pos else position for position in positions]
+                    for positions in parameter_positions
+                ]
                 index += 1
             generation_response_ids = [image_pad_token if x == magic_num else x for x in generation_response_ids]
+            if calls:
+                # The response attention mask also drops everything after the last retained EOS.
+                retained_length = min(len(generation_response_ids), self.config.max_total_response_length)
+                last_eos = next((p for p in range(retained_length - 1, -1, -1)
+                                 if generation_response_ids[p] == 151645), -1)
+                for call, positions in zip(calls, parameter_positions):
+                    call['parameter_token_positions'] = positions if positions and positions[-1] <= last_eos else []
             all_response = torch.tensor(generation_response_ids, device=idx.device, dtype=idx.dtype)
             all_response_masks = torch.tensor(all_response_masks, dtype=torch.int64, device=attention_mask.device)
             response.append(all_response)
@@ -717,6 +760,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
         
         ##### Loop Setting #####
         to_generate = list(range(batch_size * n))  # B*R, all trajs' index
+        crop_calls = [[] for _ in to_generate]
         worker_trajs_count = len(to_generate)
         max_image_num = self.config.get('limit_mm_per_prompt', {'image': 1})['image']
         max_iterations = self.max_generation_round
@@ -746,6 +790,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                 for i_gen, response_ in zip(to_generate, response):
                     # update conversation
                     response_ = list(response_)
+                    response_start = len(vllm_inputs[i_gen]['prompt_token_ids']) - prefix_prompt_lengths[i_gen]
                     vllm_inputs[i_gen]['prompt_token_ids'] += response_
                     multi_turn_response_mask[i_gen].append(torch.ones(len(response_), dtype=attention_mask.dtype, device=attention_mask.device)) # ASSISTANT, Mark as 1
                     context_lengths[i_gen] += len(response_)
@@ -762,6 +807,16 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                         self.save_traj_and_obs(os.path.join(save_dir, doc_id_list[i_gen]), json_line)
 
                     if len(tool_call_contents) > 0:
+                        crop_call = {
+                            'turn_index': current_iteration,
+                            'source': None,
+                            'bbox_2d': None,
+                            'source_bbox': None,
+                            'observation_index': None,
+                            'status': 'budget_exceeded',
+                            'parameter_token_positions': [],
+                        }
+                        crop_calls[i_gen].append(crop_call)
                         if (len(vllm_inputs[i_gen]['multi_modal_data']['image']) >= max_image_num) or (current_iteration == max_iterations - 1):   # If the current traj has already reached max_image_num, but still try to call tool, we should remove this traj.
                             idx_to_remove.append(i_gen)
                             exceed_indices.append(i_gen)
@@ -774,18 +829,27 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                             continue
 
                         assert str(i_gen) not in id_tool_query_mapping.keys()
+                        crop_call['status'] = 'failed'
                         error_info = None
                         try:
                             pattern = ".*<grounding>{\"bbox_2d\": (.*),.*\"source\": [\',\"](.*)[\',\"]}</grounding>"
                             match = re.match(pattern, decoded_resp_, re.DOTALL)
                             bbox, source = match.group(1), match.group(2)
                             json_objects = [{"bbox_2d": eval(bbox), "source": source}]
+                            crop_call['source'] = source
+                            crop_call['bbox_2d'] = json_objects[0]['bbox_2d']
                             tool_type, args = prepare_grounding_inputs_multi_turn(json_objects, observations_list[i_gen], image_size_used_list[i_gen], use_relative_coordinates=self.config.use_relative_coordinates)
                         except Exception as e:
                             print(str(e))
                             error_info = str(e)
                             tool_type = None
                             args = None
+                        if tool_type == 'grounding':
+                            crop_call['source_bbox'] = args[1]
+                            crop_call['parameter_token_positions'] = [
+                                response_start + position
+                                for position in self._crop_parameter_positions(response_, decoded_resp_, match)
+                            ]
                         id_tool_query_mapping[str(i_gen)] = {
                             "tool_type": tool_type,
                             "args": args,
@@ -933,6 +997,9 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
 
                         image_size_used_list[i_gen_].append(resized_image.size)
 
+                        crop_call = crop_calls[i_gen_][-1]
+                        crop_call['status'] = 'success'
+                        crop_call['observation_index'] = len(vllm_inputs[i_gen_]['multi_modal_data']['image'])
                         vllm_inputs[i_gen_]['multi_modal_data']['image'].append(resized_image)
                         multi_turn_response_mask[i_gen_].append(torch.zeros(len(next_turn_prompt_ids), dtype=attention_mask.dtype, device=attention_mask.device)) # USER, Mark as 0
 
@@ -970,7 +1037,14 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
 
         batch_size = batch_size * n
 
-        idx, response, seq, attention_mask, position_ids, multi_turn_response_mask = self.post_process(prefix_prompt_lengths, vllm_inputs, multi_turn_response_mask, idx, attention_mask, position_ids, input_prompt_generation_mask)
+        idx, response, seq, attention_mask, position_ids, multi_turn_response_mask = self.post_process(
+            prefix_prompt_lengths, vllm_inputs, multi_turn_response_mask, idx, attention_mask, position_ids,
+            input_prompt_generation_mask, crop_calls=crop_calls,
+        )
+        crop_call_batch = np.empty(batch_size, dtype=object)
+        for index, calls in enumerate(crop_calls):
+            crop_call_batch[index] = calls
+        non_tensor_batch['crop_calls'] = crop_call_batch
 
         # NOTE: We repeat 'multi_modal_data'
         if 'multi_modal_data' in vllm_inputs[0]:
