@@ -531,11 +531,6 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                     # HACK: filter > (voc_size+specidal_token_num) token_ids, 151664 for qwen model
                     _token_ids = output.outputs[sample_id].token_ids
                     filtered_token_ids = [token_id for token_id in _token_ids if token_id <= 151664]    # NOTE: <tool_call>: 151657, </tool_call>: 151658
-                    if 151645 not in filtered_token_ids:
-                        # replace the last token with <|im_end|> if no <|im_end|> in response,
-                        # this is to ensure successful execution of get_final_eos_mask in multi-turn scenario
-                        # filtered_token_ids[-1] = 151645
-                        filtered_token_ids = filtered_token_ids + [151645,]
                     response.append(filtered_token_ids)
         return response
 
@@ -832,6 +827,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
         reward_processes = []
         # indices_list = []
         exceed_indices = []
+        use_countercredit = prompts.meta_info.get('countercredit', False)
         with tqdm(total=worker_trajs_count, desc="Worker Rollout Progress", unit="task") as pbar:
             current_iteration = 0
             while current_iteration < max_iterations and len(to_generate) > 0:
@@ -853,9 +849,16 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                 for i_gen, response_ in zip(to_generate, response):
                     # update conversation
                     response_ = list(response_)
+                    added_eos = 151645 not in response_
+                    if added_eos:
+                        # Keep a turn boundary for attention and tool observations.
+                        response_.append(151645)
+                    generation_mask = torch.ones(len(response_), dtype=attention_mask.dtype, device=attention_mask.device)
+                    if use_countercredit and added_eos:
+                        generation_mask[-1] = 0
                     response_start = len(vllm_inputs[i_gen]['prompt_token_ids']) - prefix_prompt_lengths[i_gen]
                     vllm_inputs[i_gen]['prompt_token_ids'] += response_
-                    multi_turn_response_mask[i_gen].append(torch.ones(len(response_), dtype=attention_mask.dtype, device=attention_mask.device)) # ASSISTANT, Mark as 1
+                    multi_turn_response_mask[i_gen].append(generation_mask)
                     context_lengths[i_gen] += len(response_)
 
                     # [TOOL CALL TRIGGER] We check model's last turn response, if not any tool called, then remove this traj from to_generate

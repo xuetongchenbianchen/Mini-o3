@@ -211,6 +211,7 @@ algorithm:
   scale: 0.25
   crop_credit:
     assignment: A # A: trajectory only, B: matched crop credit, C: shuffled crop credit.
+    local_loss_weight: 1.0 # Beta for B and C. A always uses zero.
     epsilon: 0.05
     gamma: 0.5
     rho: 0.05

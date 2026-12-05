@@ -226,6 +226,26 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
 
 
 @torch.no_grad()
+def build_crop_action_loss_inputs(crop_calls, response_mask):
+    """Place each assigned advantage and its per-call weight on the crop's generated tokens."""
+    token_advantages = torch.zeros_like(response_mask, dtype=torch.float32)
+    token_weights = torch.zeros_like(token_advantages)
+    for row, calls in enumerate(crop_calls):
+        scored = [call for call in calls if call['action_advantage'] is not None]
+        for call in scored:
+            positions = call['parameter_token_positions']
+            if not positions:
+                continue
+            if (min(positions) < 0 or max(positions) >= response_mask.size(1)
+                    or len(set(positions)) != len(positions) or not response_mask[row, positions].all()
+                    or token_weights[row, positions].any()):
+                raise ValueError("Crop action token positions must be distinct generated response tokens")
+            token_advantages[row, positions] = call['action_advantage']
+            token_weights[row, positions] = 1.0 / (len(scored) * len(positions))
+    return token_advantages, token_weights
+
+
+@torch.no_grad()
 def compute_countercredit_advantage(data: DataProto, config, group_size, step, acc_reward_weight):
     response_length = data.batch['responses'].size(-1)
     response_mask = (data.batch['attention_mask'][:, -response_length:].bool()
@@ -256,6 +276,12 @@ def compute_countercredit_advantage(data: DataProto, config, group_size, step, a
     data.batch['crop_call_feedback'] = call_feedback
     data.batch['advantages'] = trajectory_advantages.unsqueeze(-1) * response_mask
     data.batch['returns'] = data.batch['advantages']
+    crop_loss_weight = 0.0 if config.assignment == 'A' else config.get('local_loss_weight', 1.0)
+    data.meta_info['crop_credit_loss_weight'] = crop_loss_weight
+    if crop_loss_weight > 0:
+        crop_advantages, crop_weights = build_crop_action_loss_inputs(labeled_calls, response_mask)
+        data.batch['crop_action_advantages'] = crop_advantages
+        data.batch['crop_action_weights'] = crop_weights
 
     # The framework logs the sum of token-level scores as the trajectory reward.
     positions = torch.arange(1, response_length + 1, device=response_mask.device)
@@ -515,11 +541,14 @@ class RayPPOTrainer(object):
                 raise ValueError("CounterCredit requires at least two trajectories per question and the multi-turn response mask")
             if actor.use_kl_loss or config.reward_model.enable:
                 raise ValueError("CounterCredit uses the rule-based answer outcome without KL or a reward model")
+            if actor.strategy != 'fsdp' or actor.policy_loss.loss_mode != 'normal':
+                raise ValueError("CounterCredit requires the FSDP actor with token-level PPO clipping")
             if not math.isfinite(config.data.acc_reward_weight) or config.data.acc_reward_weight <= 0:
                 raise ValueError("CounterCredit requires a positive accuracy reward weight")
             if crop_credit.assignment not in ('A', 'B', 'C'):
                 raise ValueError("CounterCredit assignment must be A, B, or C")
-            parameters = (crop_credit.epsilon, crop_credit.gamma, crop_credit.rho, crop_credit.cap, crop_credit.std_floor)
+            parameters = (crop_credit.epsilon, crop_credit.gamma, crop_credit.rho, crop_credit.cap,
+                          crop_credit.std_floor, crop_credit.get('local_loss_weight', 1.0))
             if (not all(math.isfinite(value) and value >= 0 for value in parameters)
                     or crop_credit.std_floor == 0 or crop_credit.epsilon > 1 or crop_credit.permutation_seed < 0):
                 raise ValueError("Invalid CounterCredit scoring parameters")
@@ -1421,6 +1450,7 @@ class RayPPOTrainer(object):
                 gen_batch.meta_info['format_reward_weight'] = self.config.data.format_reward_weight
                 gen_batch.meta_info['use_tool_reward_weight'] = self.config.data.use_tool_reward_weight
                 gen_batch.meta_info['rejection_sample'] = self.config.trainer.rejection_sample
+                gen_batch.meta_info['countercredit'] = use_countercredit
 
                 with _timer('step', timing_raw):
                     # generate a batch

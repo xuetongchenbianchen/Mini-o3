@@ -470,6 +470,10 @@ def compute_policy_loss_gspo(
     return pg_loss, pg_clipfrac, ppo_kl
 
 
+def _clipped_policy_terms(ratio, clipped_ratio, advantages):
+    return -advantages * ratio, -advantages * clipped_ratio
+
+
 def compute_policy_loss(old_log_prob,
                         log_prob,
                         advantages,
@@ -508,13 +512,12 @@ def compute_policy_loss(old_log_prob,
     ratio = torch.exp(negative_approx_kl)
     ppo_kl = verl_F.masked_mean(-negative_approx_kl, eos_mask)
 
-    pg_losses = -advantages * ratio
-    # pg_losses2 = -advantages * torch.clamp(ratio, 1.0 - cliprange, 1.0 + cliprange)
     if cliprange_low is None:
         cliprange_low = cliprange
     if cliprange_high is None:
         cliprange_high = cliprange
-    pg_losses2 = -advantages * torch.clamp(ratio, 1.0 - cliprange_low, 1.0 + cliprange_high)  # - clip(ratio, 1-cliprange, 1+cliprange) * A
+    pg_losses, pg_losses2 = _clipped_policy_terms(ratio, ratio.clamp(1.0 - cliprange_low, 1.0 + cliprange_high),
+                                                   advantages)
     
     # print("ratio.shape: ", ratio.shape, "eos_mask.shape: ", eos_mask.shape)
 
@@ -522,6 +525,31 @@ def compute_policy_loss(old_log_prob,
     pg_loss = agg_loss(loss_mat=torch.max(pg_losses, pg_losses2), loss_mask=eos_mask, loss_agg_mode=loss_agg_mode, scale=scale)
     pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses).float(), eos_mask)
     return pg_loss, pg_clipfrac, ppo_kl
+
+
+def compute_countercredit_policy_loss(old_log_prob, log_prob, trajectory_advantages, response_mask, *, cliprange,
+                                      crop_loss_weight, crop_advantages=None, crop_weights=None):
+    """Compute separate clipped trajectory and crop losses with an equal mean over trajectories."""
+    active_tokens = response_mask.bool()
+    log_ratio = torch.where(active_tokens, log_prob - old_log_prob.detach(), 0.0)
+    ratio = log_ratio.exp()
+    clipped_ratio = ratio.clamp(1.0 - cliprange, 1.0 + cliprange)
+
+    trajectory_terms, clipped_trajectory_terms = _clipped_policy_terms(ratio, clipped_ratio, trajectory_advantages)
+    # Sequence mean of token means, with an empty sequence contributing zero.
+    trajectory_weights = active_tokens / active_tokens.sum(dim=-1, keepdim=True).clamp_min(1)
+    trajectory_loss = agg_loss(torch.maximum(trajectory_terms, clipped_trajectory_terms), trajectory_weights,
+                               'seq-mean-token-sum')
+
+    crop_loss = trajectory_loss.new_zeros(())
+    if crop_loss_weight > 0:
+        crop_terms, clipped_crop_terms = _clipped_policy_terms(ratio, clipped_ratio, crop_advantages)
+        crop_loss = agg_loss(torch.maximum(crop_terms, clipped_crop_terms), crop_weights * active_tokens,
+                             'seq-mean-token-sum')
+
+    clip_fraction = verl_F.masked_mean((clipped_trajectory_terms > trajectory_terms).float(), active_tokens)
+    ppo_kl = verl_F.masked_mean(-log_ratio, active_tokens)
+    return trajectory_loss + crop_loss_weight * crop_loss, trajectory_loss, crop_loss, clip_fraction, ppo_kl
 
 
 def compute_entropy_loss(logits, eos_mask):

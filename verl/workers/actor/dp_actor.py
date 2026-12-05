@@ -239,6 +239,10 @@ class DataParallelPPOActor(BasePPOActor):
 
         temperature = data.meta_info['temperature']  # temperature must be in the data.meta_info to avoid slient error
         select_keys = ['responses', 'input_ids', 'attention_mask', 'position_ids', 'old_log_probs', 'advantages']
+        crop_loss_weight = data.meta_info.get('crop_credit_loss_weight')
+        use_countercredit = crop_loss_weight is not None
+        if use_countercredit and crop_loss_weight > 0:
+            select_keys.extend(('crop_action_advantages', 'crop_action_weights'))
         use_multi_turn_response_mask = self.config.get("use_multi_turn_response_mask", False)
         if use_multi_turn_response_mask:
             select_keys.append('multi_turn_response_mask')
@@ -280,6 +284,7 @@ class DataParallelPPOActor(BasePPOActor):
             for batch_idx, data in enumerate(dataloader):
                 # split batch into micro_batches
                 mini_batch = data
+                mini_batch_size = len(mini_batch)
                 if has_multi_modal_inputs:
                     self.gradient_accumulation = self.config.ppo_mini_batch_size // self.config.ppo_micro_batch_size_per_gpu
                     num_micro_batches = mini_batch.batch.batch_size[0] // self.config.ppo_micro_batch_size_per_gpu
@@ -342,7 +347,13 @@ class DataParallelPPOActor(BasePPOActor):
 
                     # print(f"log_prob.shape: {log_prob.shape}, log_prob.mean(): {log_prob.mean()}, entropy.shape: {entropy.shape}, entropy.mean(): {entropy.mean()}, response_mask.shape: {response_mask.shape}, response_mask.sum(): {response_mask.sum()}")
 
-                    if self.config.policy_loss.loss_mode == 'gspo':
+                    if use_countercredit:
+                        pg_loss, trajectory_loss, crop_loss, pg_clipfrac, ppo_kl = core_algos.compute_countercredit_policy_loss(
+                            old_log_prob=old_log_prob, log_prob=log_prob, trajectory_advantages=advantages,
+                            response_mask=response_mask, cliprange=clip_ratio, crop_loss_weight=crop_loss_weight,
+                            crop_advantages=data.get('crop_action_advantages'), crop_weights=data.get('crop_action_weights'),
+                        )
+                    elif self.config.policy_loss.loss_mode == 'gspo':
                         # print("self.config.policy_loss.loss_agg_mode: ", self.config.policy_loss.loss_agg_mode)
                         pg_loss, pg_clipfrac, ppo_kl = core_algos.compute_policy_loss_gspo(
                             old_log_prob=old_log_prob,
@@ -387,7 +398,9 @@ class DataParallelPPOActor(BasePPOActor):
                         metrics['actor/kl_loss'] = kl_loss.detach().item()
                         metrics['actor/kl_coef'] = self.config.kl_loss_coef
 
-                    if self.config.use_dynamic_bsz:
+                    if use_countercredit:
+                        loss = policy_loss * (responses.size(0) / mini_batch_size)
+                    elif self.config.use_dynamic_bsz:
                         # relative to the dynamic bsz
                         loss = policy_loss * (len(data) / self.config.ppo_mini_batch_size)
                     else:
@@ -402,6 +415,9 @@ class DataParallelPPOActor(BasePPOActor):
                         'actor/log_prob_mean': log_prob.mean().detach().item(),
                         'actor/entropy_mean': entropy.mean().detach().item()
                     }
+                    if use_countercredit:
+                        data['actor/trajectory_pg_loss'] = trajectory_loss.detach().item()
+                        data['actor/crop_pg_loss'] = crop_loss.detach().item()
                     append_to_dict(metrics, data)
 
                 grad_norm = self._optimizer_step()
