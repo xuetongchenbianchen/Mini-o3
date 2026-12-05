@@ -132,6 +132,8 @@ actor_rollout_ref:
     use_relative_coordinates: False
     save_traj_dir: null
     save_traj: False
+    crop_credit_probes: 0 # Same-size random patches per crop, or 0 to disable scoring.
+    crop_credit_probe_seed: 42
     vllm_infer_batch_size: 64
     val_do_sample: False
     val_n: 1

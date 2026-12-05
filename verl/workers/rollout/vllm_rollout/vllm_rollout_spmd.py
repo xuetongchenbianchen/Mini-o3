@@ -46,12 +46,13 @@ from torch import nn
 from typing import Any, Union
 from verl import DataProto
 from verl.workers.rollout.base import BaseRollout
+from .crop_credit import ANSWER_REQUEST, CropCreditScorer, correct_option, random_crop_boxes
 from .function_tools import prepare_grounding_inputs_multi_turn, crop_image, get_valid_mask
 from vllm.distributed import parallel_state as vllm_ps
 from vllm import LLM, SamplingParams
 from verl.third_party.vllm import vllm_version
 from verl.models.transformers.qwen2_vl import get_rope_index
-from verl.trainer.constants import ERROR_INFO_MULTI_TURN_PROMPT
+from verl.trainer.constants import ERROR_INFO_MULTI_TURN_PROMPT, TOOL_CALL_CROP_MULTI_TRUN_PROMPT
 from verl.utils.torch_functional import get_eos_mask, get_final_eos_mask, pad_2d_list_to_length, pad_sequence_to_length
 from verl.protocol import DataProtoItem
 import os
@@ -342,9 +343,11 @@ def compute_reward(reward_fn, gpt_reward_fn, batch, non_tensor_batch, idx_to_rem
     if gpt_reward_fn:
         data_source_list = cur_batch.non_tensor_batch['data_source']
         print(f"ready to call gpt reward function for {len(data_source_list)} samples")
-        reward_tensor, acc_reward_tensor, format_reward_tensor, invalid_uids = gpt_reward_fn(cur_batch)
+        scores = gpt_reward_fn(cur_batch)
     else:
-        reward_tensor, acc_reward_tensor, format_reward_tensor, invalid_uids = reward_fn(cur_batch)
+        scores = reward_fn(cur_batch)
+    reward_tensor, acc_reward_tensor, format_reward_tensor = scores[:3]
+    invalid_uids = scores[-1]
     
     # global_invalid_uids.extend(invalid_uids)
 
@@ -534,6 +537,19 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                     response.append(filtered_token_ids)
         return response
 
+    def _decoded_crop_suffix_spans(self, response_ids, decoded_response):
+        """Align the ASCII tool-call suffix without re-encoding the sampled turn."""
+        end = len(decoded_response)
+        for index in range(len(response_ids) - 1, -1, -1):
+            piece = self.tokenizer.decode([response_ids[index]], skip_special_tokens=True)
+            if not piece:
+                continue
+            start = end - len(piece)
+            if start < 0 or decoded_response[start:end] != piece:
+                return
+            yield index, start, end
+            end = start
+
     def _crop_parameter_positions(self, response_ids, decoded_response, grounding_match):
         """Locate the coordinate values and source in the actual sampled tokens."""
         bbox_start = grounding_match.start(1)
@@ -543,24 +559,62 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
         if len(spans) != 4:
             return []
         spans.append(grounding_match.span(2))
-
-        # The crop parameters are ASCII. Walk back from the end of the sampled
-        # turn so that the reasoning text can contain multi-byte characters.
         positions = []
-        end = len(decoded_response)
-        for index in range(len(response_ids) - 1, -1, -1):
-            piece = self.tokenizer.decode([response_ids[index]], skip_special_tokens=True)
-            if not piece:
-                continue
-            start = end - len(piece)
-            if start < 0 or decoded_response[start:end] != piece:
-                return []
+        for index, start, end in self._decoded_crop_suffix_spans(response_ids, decoded_response):
             if any(start < span_end and span_start < end for span_start, span_end in spans):
                 positions.append(index)
             if start <= spans[0][0]:
                 return positions[::-1]
-            end = start
         return []
+
+    def _before_crop_ids(self, response_ids, decoded_response, call_start):
+        for index, start, end in self._decoded_crop_suffix_spans(response_ids, decoded_response):
+            if start <= call_start < end:
+                boundary = self.tokenizer.encode(decoded_response[start:call_start], add_special_tokens=False)
+                return response_ids[:index] + boundary
+        return None
+
+    def _score_crop_calls(self, scorer, contexts, model_input, original_image, gold_index, seed):
+        prompt_ids = model_input['prompt_token_ids']
+        images = model_input['multi_modal_data']['image']
+        now_suffix = self.tokenizer.encode("<|im_end|>\n<|im_start|>user\n" + ANSWER_REQUEST, add_special_tokens=False)
+        for call, turn_start, turn_end, reasoning_ids, observation_prompt, image_token_expansion in contexts:
+            if gold_index is None or reasoning_ids is None or not call['parameter_token_positions']:
+                call['probe_status'] = 'unsupported_options' if gold_index is None else 'missing_action_tokens'
+                continue
+
+            now_ids = prompt_ids[:turn_start] + reasoning_ids + now_suffix
+            observed_suffix = "<|im_start|>user\n" + observation_prompt + "\n" + ANSWER_REQUEST
+            observed_ids = prompt_ids[:turn_end] + self.tokenizer.encode(observed_suffix, add_special_tokens=False)
+            # Reserve one slot for the option and one for vLLM's completion token.
+            if max(len(now_ids), len(observed_ids)) + image_token_expansion + 2 > self.config.max_total_response_length:
+                call['probe_status'] = 'context_exceeded'
+                continue
+
+            boxes = random_crop_boxes(original_image.size, call['original_bbox'], self.config.crop_credit_probes,
+                                      f"{seed}:{call['turn_index']}")
+            if not boxes:
+                call['probe_status'] = 'no_distinct_patch'
+                continue
+
+            observation_index = call['observation_index']
+            earlier_images = images[:observation_index]
+            branches = [{'prompt_token_ids': now_ids, 'multi_modal_data': {'image': earlier_images}},
+                        {'prompt_token_ids': observed_ids, 'multi_modal_data': {'image': images[:observation_index + 1]}}]
+            for box in boxes:
+                patch = process_image(original_image.crop(box), max_pixels=self.max_pixels, min_pixels=self.min_pixels)
+                branches.append({'prompt_token_ids': observed_ids, 'multi_modal_data': {'image': earlier_images + [patch]}})
+
+            scores = scorer.score(branches, gold_index)
+            if scores is None:
+                call['probe_status'] = 'invalid_logprobs'
+                continue
+            now_score, real_score, *random_scores = scores
+            decision_value = real_score - now_score
+            evidence_value = real_score - sum(random_scores) / len(random_scores)
+            call.update(probe_status='scored', u_now=now_score, u_real=real_score, u_random=random_scores,
+                        random_boxes=boxes, decision_value=decision_value, evidence_value=evidence_value,
+                        q=min(decision_value, evidence_value))
 
     def post_process(self, prefix_prompt_lengths, vllm_inputs, multi_turn_response_mask, idx, attention_mask, position_ids,
                      input_prompt_generation_mask, crop_calls=None):
@@ -761,6 +815,12 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
         ##### Loop Setting #####
         to_generate = list(range(batch_size * n))  # B*R, all trajs' index
         crop_calls = [[] for _ in to_generate]
+        probe_count = self.config.get('crop_credit_probes', 0)
+        if probe_count < 0:
+            raise ValueError("The number of random crop probes must be nonnegative")
+        probe_contexts = [[] for _ in to_generate] if probe_count else None
+        if probe_contexts is not None and not self.use_raw_image:
+            raise ValueError("Crop credit probes require the original image")
         worker_trajs_count = len(to_generate)
         max_image_num = self.config.get('limit_mm_per_prompt', {'image': 1})['image']
         max_iterations = self.max_generation_round
@@ -787,6 +847,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
 
                 idx_to_remove = []
                 id_tool_query_mapping = {}
+                probe_prefixes = {}
                 for i_gen, response_ in zip(to_generate, response):
                     # update conversation
                     response_ = list(response_)
@@ -855,6 +916,12 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                             "args": args,
                             "error_info": error_info,
                         }
+                        if probe_contexts is not None and tool_type == 'grounding':
+                            call_start = decoded_resp_.rfind('<grounding>', 0, match.start(1))
+                            probe_prefixes[i_gen] = (
+                                prefix_prompt_lengths[i_gen] + response_start,
+                                self._before_crop_ids(response_, decoded_resp_, call_start),
+                            )
                     # Direct Answer
                     else:
                         # remove this traj from to_generate
@@ -984,7 +1051,10 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
 
                     if isinstance(tool_call_result_, Image.Image):
                         # Construct Next Round Prompt
-                        tool_call_prompt_message = "<|im_start|>user\n" + TOOL_CALL_CROP_PROMPT_MAP[self.multi_turn_prompt_type].format(action_turn=current_iteration, observation_turn=current_iteration+1) + "<|im_end|>\n<|im_start|>assistant\n"
+                        observation_prompt = TOOL_CALL_CROP_MULTI_TRUN_PROMPT.format(
+                            action_turn=current_iteration, observation_turn=current_iteration + 1,
+                        )
+                        tool_call_prompt_message = "<|im_start|>user\n" + observation_prompt + "<|im_end|>\n<|im_start|>assistant\n"
                         
                         next_turn_prompt_ids = self.tokenizer.encode(tool_call_prompt_message)
                         # update conversation
@@ -1005,6 +1075,20 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
 
                         image_token_num = self.calculate_image_token_num(resized_image)
                         context_lengths[i_gen_] += len(next_turn_prompt_ids) + image_token_num - 1
+                        if probe_contexts is not None:
+                            query = id_tool_query_mapping[str(i_gen_)]
+                            source_image, (x0, y0, x1, y1) = query['args']
+                            source_index = next(i for i, image in enumerate(observations_list[i_gen_]) if image is source_image)
+                            origin_x, origin_y = next(
+                                (earlier['original_bbox'][:2] for earlier in crop_calls[i_gen_][:-1]
+                                 if earlier['observation_index'] == source_index), (0, 0),
+                            )
+                            crop_call['original_bbox'] = [origin_x + x0, origin_y + y0, origin_x + x1, origin_y + y1]
+                            turn_start, reasoning_ids = probe_prefixes[i_gen_]
+                            raw_length = len(vllm_inputs[i_gen_]['prompt_token_ids'])
+                            probe_contexts[i_gen_].append((crop_call, turn_start, raw_length - len(next_turn_prompt_ids),
+                                                          reasoning_ids, observation_prompt,
+                                                          int(context_lengths[i_gen_]) - raw_length))
 
                     else:
                         tool_call_prompt_message = "<|im_start|>user\n" + tool_call_result_ + ERROR_INFO_MULTI_TURN_PROMPT + "<|im_end|>\n<|im_start|>assistant\n"
@@ -1041,6 +1125,19 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
             prefix_prompt_lengths, vllm_inputs, multi_turn_response_mask, idx, attention_mask, position_ids,
             input_prompt_generation_mask, crop_calls=crop_calls,
         )
+        if probe_contexts is not None and any(probe_contexts):
+            scorer = CropCreditScorer(self.tokenizer, self.inference_engine,
+                                     SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=0, detokenize=False),
+                                     self.config.vllm_infer_batch_size)
+            for index, contexts in enumerate(probe_contexts):
+                if not contexts:
+                    continue
+                gold_index = correct_option(raw_prompts[index], ground_truth_list[index])
+                seed = f"{self.config.crop_credit_probe_seed}:{data_source_list[index]}:{doc_id_list[index]}"
+                self._score_crop_calls(scorer, contexts, vllm_inputs[index], observations_list[index][0], gold_index, seed)
+                if save_traj:
+                    for call, *_ in contexts:
+                        self.save_traj_and_obs(os.path.join(save_dir, doc_id_list[index]), {'crop_call': call})
         crop_call_batch = np.empty(batch_size, dtype=object)
         for index, calls in enumerate(crop_calls):
             crop_call_batch[index] = calls
