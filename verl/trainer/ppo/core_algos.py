@@ -18,6 +18,8 @@ The function implemented in this file should be used by trainer with different d
 implement PPO
 """
 
+import math
+
 import numpy as np
 import torch
 from collections import defaultdict
@@ -177,6 +179,68 @@ def compute_grpo_outcome_advantage(token_level_rewards: torch.Tensor,
         scores = scores.unsqueeze(-1).tile([1, response_length]) * eos_mask
 
     return scores, scores
+
+
+def compute_crop_call_credit(calls, correct, *, epsilon, gamma, rho, cap, assignment, permutation_rng):
+    """Price a trajectory's calls and assign its centered crop rewards."""
+    labeled_calls = []
+    scored_calls = []
+    paid = 0.0
+    charged_calls = 0
+    for call in calls:
+        score = call.get('q')
+        scorable = call['status'] == 'success' and score is not None and math.isfinite(score)
+        verified = scorable and correct and score > epsilon
+        reward = 0.0
+        if verified:
+            capped_total = min(cap, paid + gamma * (score - epsilon))
+            reward = capped_total - paid
+            paid = capped_total
+        elif call['status'] in ('success', 'failed'):
+            charged_calls += 1
+
+        labeled_call = dict(call, verified=verified, crop_reward=reward,
+                            centered_crop_reward=None, action_advantage=None)
+        labeled_calls.append(labeled_call)
+        if scorable:
+            scored_calls.append(labeled_call)
+
+    if scored_calls:
+        mean_reward = paid / len(scored_calls)
+        advantages = [call['crop_reward'] - mean_reward for call in scored_calls]
+        if assignment == 'C':
+            assigned_advantages = permutation_rng.permutation(advantages).tolist()
+        elif assignment == 'B':
+            assigned_advantages = advantages
+        else:
+            assigned_advantages = [0.0] * len(scored_calls)
+        for call, centered, assigned in zip(scored_calls, advantages, assigned_advantages):
+            call['centered_crop_reward'] = centered
+            call['action_advantage'] = assigned
+
+    return paid - rho * charged_calls, labeled_calls
+
+
+@torch.no_grad()
+def compute_countercredit_trajectory_advantage(outcomes, call_feedback, uids, group_size, std_floor):
+    """Normalize answer outcomes and separately center call feedback within each question."""
+    if group_size < 2:
+        raise ValueError("Sample standard deviation requires at least two trajectories per question")
+    groups = defaultdict(list)
+    for row, uid in enumerate(uids):
+        groups[uid].append(row)
+
+    advantages = torch.empty_like(outcomes)
+    for rows in groups.values():
+        if len(rows) != group_size:
+            raise ValueError(f"CounterCredit expected {group_size} trajectories per question, received {len(rows)}")
+        group_outcomes = outcomes[rows]
+        outcome_mean = group_outcomes.mean()
+        outcome_std = group_outcomes.std(unbiased=True).clamp_min(std_floor)
+        group_feedback = call_feedback[rows]
+        advantages[rows] = ((group_outcomes - outcome_mean) / outcome_std
+                            + (outcome_mean > 0) * (group_feedback - group_feedback.mean()))
+    return advantages
 
 
 def compute_rloo_outcome_advantage(token_level_rewards: torch.Tensor,

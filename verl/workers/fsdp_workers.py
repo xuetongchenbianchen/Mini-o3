@@ -19,6 +19,7 @@ import logging
 import os
 import time
 import warnings
+from contextlib import nullcontext
 from typing import Union
 
 import torch
@@ -635,18 +636,16 @@ class ActorRolloutRefWorker(Worker):
                 if self.generation_config is not None else self.tokenizer.pad_token_id,
         }
         prompts.meta_info.update(meta_info)
-        # with self.rollout_sharding_manager:
-        # after parameters sync with rollout, offload actor model to CPU
-        # if self._is_offload_param:
-        #     offload_fsdp_model_to_cpu(self.actor_module_fsdp)
-        # if self._is_offload_optimizer:
-        #     offload_fsdp_optimizer(optimizer=self.actor_optimizer)
-        log_gpu_memory_usage('After entering rollout sharding manager', logger=logger)
-        prompts = self.rollout_sharding_manager.preprocess_data(prompts)
-        output = self.rollout.generate_sequences(prompts=prompts)
-        print("----fsdp_worker_rollout generate_sequence time: ", time.time())
-        log_gpu_memory_usage('After rollout generation', logger=logger)
-        output = self.rollout_sharding_manager.postprocess_data(output)
+        sync_crop_probes = (self.config.rollout.name == 'vllm_multi_turn_tool_call'
+                            and self.config.rollout.get('crop_credit_probes', 0) > 0)
+        # Use the actor weights for both generation and probing on this batch.
+        with self.rollout_sharding_manager if sync_crop_probes else nullcontext():
+            log_gpu_memory_usage('After entering rollout sharding manager', logger=logger)
+            prompts = self.rollout_sharding_manager.preprocess_data(prompts)
+            output = self.rollout.generate_sequences(prompts=prompts)
+            print("----fsdp_worker_rollout generate_sequence time: ", time.time())
+            log_gpu_memory_usage('After rollout generation', logger=logger)
+            output = self.rollout_sharding_manager.postprocess_data(output)
 
         output = output.to('cpu')
 

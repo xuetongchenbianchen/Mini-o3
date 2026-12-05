@@ -17,6 +17,7 @@ This trainer supports model-agonistic model initialization with huggingface
 """
 
 import os
+import math
 import re
 import uuid
 import wandb
@@ -76,6 +77,7 @@ class AdvantageEstimator(str, Enum):
     """
     GAE = 'gae'
     GRPO = 'grpo'
+    COUNTERCREDIT = 'countercredit'
     REINFORCE_PLUS_PLUS = 'reinforce_plus_plus'
     REMAX = 'remax'
     RLOO = 'rloo'
@@ -220,6 +222,49 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
         data.batch['returns'] = returns
     else:
         raise NotImplementedError
+    return data
+
+
+@torch.no_grad()
+def compute_countercredit_advantage(data: DataProto, config, group_size, step, acc_reward_weight):
+    response_length = data.batch['responses'].size(-1)
+    response_mask = (data.batch['attention_mask'][:, -response_length:].bool()
+                     & data.batch['multi_turn_response_mask'][:, -response_length:].bool())
+    accuracy_scores = torch.as_tensor(data.non_tensor_batch['acc_scores'].tolist(), dtype=torch.float32,
+                                      device=response_mask.device)
+    correct = torch.isclose(accuracy_scores, accuracy_scores.new_tensor(acc_reward_weight), rtol=1e-5, atol=0.0)
+    if not ((accuracy_scores == 0) | correct).all():
+        raise ValueError("CounterCredit requires binary answer outcomes from the accuracy reward")
+    outcomes = correct.float()
+
+    permutation_rng = np.random.default_rng([config.permutation_seed, step]) if config.assignment == 'C' else None
+    calls = data.non_tensor_batch['crop_calls']
+    labeled_calls = np.empty(len(calls), dtype=object)
+    feedbacks = []
+    for row, is_correct in enumerate(correct.tolist()):
+        feedback, labeled_calls[row] = core_algos.compute_crop_call_credit(
+            calls[row], is_correct, epsilon=config.epsilon, gamma=config.gamma, rho=config.rho, cap=config.cap,
+            assignment=config.assignment, permutation_rng=permutation_rng,
+        )
+        feedbacks.append(feedback)
+
+    call_feedback = outcomes.new_tensor(feedbacks)
+    trajectory_advantages = core_algos.compute_countercredit_trajectory_advantage(
+        outcomes, call_feedback, data.non_tensor_batch['uid'], group_size, config.std_floor,
+    )
+    data.non_tensor_batch['crop_calls'] = labeled_calls
+    data.batch['crop_call_feedback'] = call_feedback
+    data.batch['advantages'] = trajectory_advantages.unsqueeze(-1) * response_mask
+    data.batch['returns'] = data.batch['advantages']
+
+    # The framework logs the sum of token-level scores as the trajectory reward.
+    positions = torch.arange(1, response_length + 1, device=response_mask.device)
+    last_generated = (response_mask * positions).amax(dim=1)
+    scores = torch.zeros_like(data.batch['responses'], dtype=outcomes.dtype)
+    scores.scatter_(1, (last_generated - 1).clamp_min(0).unsqueeze(1),
+                    ((outcomes + call_feedback) * (last_generated > 0)).unsqueeze(1))
+    data.batch['token_level_scores'] = scores
+    data.batch['token_level_rewards'] = scores
     return data
 
 
@@ -445,18 +490,39 @@ class RayPPOTrainer(object):
         if self.config.algorithm.adv_estimator == AdvantageEstimator.GAE:
             self.use_critic = True
         elif self.config.algorithm.adv_estimator in [
-                AdvantageEstimator.GRPO, AdvantageEstimator.REINFORCE_PLUS_PLUS, AdvantageEstimator.REMAX,
-                AdvantageEstimator.RLOO
+                AdvantageEstimator.GRPO, AdvantageEstimator.COUNTERCREDIT, AdvantageEstimator.REINFORCE_PLUS_PLUS,
+                AdvantageEstimator.REMAX, AdvantageEstimator.RLOO
         ]:
             self.use_critic = False
         else:
             raise NotImplementedError
 
+        if config.algorithm.adv_estimator == AdvantageEstimator.COUNTERCREDIT:
+            config.trainer.rejection_sample = False
         self._validate_config()
         self._create_dataloader()
 
     def _validate_config(self):
         config = self.config
+        if config.algorithm.adv_estimator == AdvantageEstimator.COUNTERCREDIT:
+            crop_credit = config.algorithm.crop_credit
+            rollout = config.actor_rollout_ref.rollout
+            actor = config.actor_rollout_ref.actor
+            if (config.data.tool_call != 'crop' or rollout.name != 'vllm_multi_turn_tool_call'
+                    or rollout.mode != 'sync' or not rollout.use_raw_image or rollout.crop_credit_probes < 1):
+                raise ValueError("CounterCredit requires synchronous vLLM crop rollout with original images and probes enabled")
+            if rollout.n < 2 or not actor.use_multi_turn_response_mask:
+                raise ValueError("CounterCredit requires at least two trajectories per question and the multi-turn response mask")
+            if actor.use_kl_loss or config.reward_model.enable:
+                raise ValueError("CounterCredit uses the rule-based answer outcome without KL or a reward model")
+            if not math.isfinite(config.data.acc_reward_weight) or config.data.acc_reward_weight <= 0:
+                raise ValueError("CounterCredit requires a positive accuracy reward weight")
+            if crop_credit.assignment not in ('A', 'B', 'C'):
+                raise ValueError("CounterCredit assignment must be A, B, or C")
+            parameters = (crop_credit.epsilon, crop_credit.gamma, crop_credit.rho, crop_credit.cap, crop_credit.std_floor)
+            if (not all(math.isfinite(value) and value >= 0 for value in parameters)
+                    or crop_credit.std_floor == 0 or crop_credit.epsilon > 1 or crop_credit.permutation_seed < 0):
+                raise ValueError("Invalid CounterCredit scoring parameters")
         # number of GPUs total
         n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
 
@@ -777,7 +843,7 @@ class RayPPOTrainer(object):
             
             rounds_num = rounds_nums[idx]
             
-            if rounds_num >= len(rounds_num_list) or rounds_num < 0:
+            if rounds_num > len(rounds_num_list) or rounds_num < 0:
                 continue
             
             assert rounds_num <= self.config.actor_rollout_ref.rollout.max_generation_round, f"rounds_num {rounds_num} should not be greater than max_generation_round {self.config.actor_rollout_ref.rollout.max_generation_round}"
@@ -862,6 +928,7 @@ class RayPPOTrainer(object):
                 'recompute_log_prob': False,
                 'do_sample': self.config.actor_rollout_ref.rollout.val_do_sample, #False,
                 'is_validate': True,
+                'validate': True,
             }
 
             # pad to be divisible by dp_size
@@ -1314,6 +1381,7 @@ class RayPPOTrainer(object):
         batch = None
         num_prompt_in_batch = 0
         num_gen_batches = 0
+        use_countercredit = self.config.algorithm.adv_estimator == AdvantageEstimator.COUNTERCREDIT
         statistics_dict = self._initialize_statistics_dict()
         for epoch in range(self.config.trainer.total_epochs):
             prev = time.time()
@@ -1352,6 +1420,7 @@ class RayPPOTrainer(object):
                 gen_batch.meta_info['acc_reward_weight'] = self.config.data.acc_reward_weight
                 gen_batch.meta_info['format_reward_weight'] = self.config.data.format_reward_weight
                 gen_batch.meta_info['use_tool_reward_weight'] = self.config.data.use_tool_reward_weight
+                gen_batch.meta_info['rejection_sample'] = self.config.trainer.rejection_sample
 
                 with _timer('step', timing_raw):
                     # generate a batch
@@ -1430,7 +1499,8 @@ class RayPPOTrainer(object):
                         statistics_dict['solve_acc'] += new_batch.non_tensor_batch['acc_scores'].sum()
                         statistics_dict['solve_format'] += new_batch.non_tensor_batch['format_scores'].sum()
                         statistics_dict['solve_overlong'] += new_batch.non_tensor_batch['overlong_scores'].sum()
-                        statistics_dict["effective_num"] += valid_mask.sum().item() // self.config.actor_rollout_ref.rollout.n
+                        accepted_trajectories = len(valid_mask) if use_countercredit else valid_mask.sum().item()
+                        statistics_dict["effective_num"] += accepted_trajectories // self.config.actor_rollout_ref.rollout.n
 
                         if self.config.trainer.rejection_sample:
                             # If no valid samples remain, skip this batch and get a new one
@@ -1477,34 +1547,32 @@ class RayPPOTrainer(object):
 
                         self._add_exceed_statistics(batch, metrics)
                         self._update_metrics(statistics_dict, metrics)
-                        self._balance_batch(batch, metrics=metrics)
-
-                        # compute rewards. apply_kl_penalty if available
-                        if not self.config.actor_rollout_ref.actor.get('use_kl_loss', False):
-                            batch, kl_metrics = apply_kl_penalty(batch,
-                                                                 kl_ctrl=self.kl_ctrl,
-                                                                 kl_penalty=self.config.algorithm.kl_penalty)
-                            metrics.update(kl_metrics)
+                        if use_countercredit:
+                            # Assign crop advantages in rollout order before balancing changes the row order.
+                            batch = compute_countercredit_advantage(
+                                batch, self.config.algorithm.crop_credit, self.config.actor_rollout_ref.rollout.n,
+                                self.global_steps, self.config.data.acc_reward_weight,
+                            )
+                            self._balance_batch(batch, metrics=metrics)
                         else:
-                            batch.batch['token_level_rewards'] = batch.batch['token_level_scores']
+                            self._balance_batch(batch, metrics=metrics)
 
-                        exceed_mask = None
-                        if self.config.actor_rollout_ref.actor.ignore_exceed:
-                            exceed_mask = batch.batch['exceed_mask']
+                            if not self.config.actor_rollout_ref.actor.get('use_kl_loss', False):
+                                batch, kl_metrics = apply_kl_penalty(batch, kl_ctrl=self.kl_ctrl,
+                                                                     kl_penalty=self.config.algorithm.kl_penalty)
+                                metrics.update(kl_metrics)
+                            else:
+                                batch.batch['token_level_rewards'] = batch.batch['token_level_scores']
 
-                        # compute advantages, executed on the driver process
-                        norm_adv_by_std_in_grpo = self.config.algorithm.get('norm_adv_by_std_in_grpo', True)
-                        norm_by_importance = self.config.algorithm.get('norm_by_importance', "v1")
-                        scale = self.config.algorithm.get('scale', 1/4)
-                        batch = compute_advantage(batch,
-                                                  adv_estimator=self.config.algorithm.adv_estimator,
-                                                  gamma=self.config.algorithm.gamma,
-                                                  lam=self.config.algorithm.lam,
-                                                  num_repeat=self.config.actor_rollout_ref.rollout.n,
-                                                  exceed_mask=exceed_mask,
-                                                  norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                                                  norm_by_importance=norm_by_importance,
-                                                  scale=scale,)
+                            exceed_mask = batch.batch['exceed_mask'] if self.config.actor_rollout_ref.actor.ignore_exceed else None
+                            batch = compute_advantage(
+                                batch, adv_estimator=self.config.algorithm.adv_estimator,
+                                gamma=self.config.algorithm.gamma, lam=self.config.algorithm.lam,
+                                num_repeat=self.config.actor_rollout_ref.rollout.n, exceed_mask=exceed_mask,
+                                norm_adv_by_std_in_grpo=self.config.algorithm.get('norm_adv_by_std_in_grpo', True),
+                                norm_by_importance=self.config.algorithm.get('norm_by_importance', 'v1'),
+                                scale=self.config.algorithm.get('scale', 1/4),
+                            )
 
                     if self.use_reference_policy and self.config.actor_rollout_ref.actor.use_kl_loss and self.config.actor_rollout_ref.actor.kl_loss_coef > 0:
                         # compute reference log_prob

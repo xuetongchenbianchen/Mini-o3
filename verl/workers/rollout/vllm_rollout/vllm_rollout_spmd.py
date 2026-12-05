@@ -347,6 +347,7 @@ def compute_reward(reward_fn, gpt_reward_fn, batch, non_tensor_batch, idx_to_rem
     else:
         scores = reward_fn(cur_batch)
     reward_tensor, acc_reward_tensor, format_reward_tensor = scores[:3]
+    overlong_reward_tensor = scores[3] if len(scores) == 5 else torch.zeros_like(reward_tensor)
     invalid_uids = scores[-1]
     
     # global_invalid_uids.extend(invalid_uids)
@@ -355,7 +356,8 @@ def compute_reward(reward_fn, gpt_reward_fn, batch, non_tensor_batch, idx_to_rem
     # queue.put(result)
 
     print(f'iteration: {iteration}')
-    return reward_tensor.numpy(), acc_reward_tensor.numpy(), format_reward_tensor.numpy(), invalid_uids, idx_to_remove_tensor.numpy()
+    return (reward_tensor.numpy(), acc_reward_tensor.numpy(), format_reward_tensor.numpy(),
+            overlong_reward_tensor.numpy(), invalid_uids, idx_to_remove_tensor.numpy())
     # result = (reward_tensor, acc_reward_tensor, format_reward_tensor, invalid_uids, idx_to_remove_tensor)
     # result_list.append(result)
     print("end reward compute")
@@ -1184,6 +1186,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
         reward_tensor = torch.zeros_like(response, dtype=torch.float32)
         acc_reward_tensor = reward_tensor.clone()
         format_reward_tensor = reward_tensor.clone()
+        overlong_reward_tensor = reward_tensor.clone()
         invalid_uids = []
 
         # print(f"queue.empty(): {queue.empty()}")
@@ -1193,7 +1196,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
         for iteration, future in enumerate(reward_processes):
         # for rewards in result_list:
             rewards = ray.get(future)
-            reward_tensor_cur, acc_reward_tensor_cur, format_reward_tensor_cur, invalid_uids_cur, indices = rewards
+            reward_tensor_cur, acc_reward_tensor_cur, format_reward_tensor_cur, overlong_reward_tensor_cur, invalid_uids_cur, indices = rewards
 
             reward_tensor_cur = torch.from_numpy(reward_tensor_cur).to(device=reward_tensor.device)
             acc_reward_tensor_cur = torch.from_numpy(acc_reward_tensor_cur).to(device=reward_tensor.device)
@@ -1213,6 +1216,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
             reward_tensor[indices] = reward_tensor_cur
             acc_reward_tensor[indices] = acc_reward_tensor_cur
             format_reward_tensor[indices] = format_reward_tensor_cur
+            overlong_reward_tensor[indices] = torch.as_tensor(overlong_reward_tensor_cur, device=reward_tensor.device)
             invalid_uids.extend(invalid_uids_cur)
 
         assert cnt == reward_tensor.shape[0], f"cnt: {cnt}, reward_tensor.shape: {reward_tensor.shape}"
@@ -1227,6 +1231,11 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
         exceed_indices = torch.tensor(exceed_indices, dtype=torch.int64, device=idx.device)
         exceed_mask = torch.zeros((batch_size,), dtype=torch.bool, device=idx.device)
         exceed_mask[exceed_indices] = True
+        void_mask = torch.tensor(
+            [not re.search(r'<answer>.+?</answer>\s*$', turns[-1], re.DOTALL) for turns in first_round_responses],
+            dtype=torch.bool, device=idx.device,
+        ) & ~exceed_mask
+        non_tensor_batch['rounds_nums'] = np.array([len(turns) for turns in first_round_responses], dtype=object)
 
         # all the tp ranks should contain the same data here. data in all ranks are valid
         # NOTE: .contiguous() for broadcast
@@ -1241,6 +1250,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                 'multi_turn_response_mask': multi_turn_response_mask.contiguous(),
                 'reward_tensor': reward_tensor.contiguous(),
                 'exceed_mask': exceed_mask.contiguous(),
+                'void_mask': void_mask.contiguous(),
                 # 'acc_reward_tensor': acc_reward_tensor.contiguous(),
                 # 'format_reward_tensor': format_reward_tensor.contiguous()
             },
@@ -1262,13 +1272,15 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
             valid_mask, invalid_mask, wrong_and_use_tool_uids, wrong_and_direct_answer_uids, statistics_dict = get_valid_mask(non_tensor_batch['uid'], non_tensor_batch['multi_modal_data'], prompts.meta_info, reward_tensor, acc_reward_tensor, format_reward_tensor, invalid_uids)
             statistics_dict['wrong_and_use_tool_uids'] = wrong_and_use_tool_uids
             statistics_dict['wrong_and_direct_answer_uids'] = wrong_and_direct_answer_uids
-            non_tensor_batch['multi_modal_data'][invalid_mask] = None
+            if prompts.meta_info.get('rejection_sample', True):
+                non_tensor_batch['multi_modal_data'][invalid_mask] = None
             non_tensor_batch['valid_mask'] = np.array(valid_mask, dtype=object)  
 
             
         data = DataProto(batch=batch, non_tensor_batch=non_tensor_batch)   
         data.non_tensor_batch['acc_scores'] = np.array(acc_reward_tensor.cpu().sum(-1), dtype=object)
         data.non_tensor_batch['format_scores'] = np.array(format_reward_tensor.cpu().sum(-1), dtype=object)
+        data.non_tensor_batch['overlong_scores'] = np.array(overlong_reward_tensor.cpu().sum(-1), dtype=object)
         if not prompts.meta_info.get('validate', False):
             # add empty list with num of "self.config.n - 1" 
             # to make the non_tensor_batch data size equals to rollout.n * batch_size for the communication
