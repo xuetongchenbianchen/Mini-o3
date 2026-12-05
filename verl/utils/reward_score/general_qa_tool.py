@@ -12,14 +12,22 @@ class GPT4VisionClient:
     """Client for interacting with GPT-4 Vision API"""
 
     def __init__(self, endpoint=None, api_key=None):
-        api_key = os.environ.get("API_KEY", None)
-        end_point = os.environ.get("END_POINT", None)
-        api_version = os.environ.get("API_VERSION", None)
-        self.client = openai.AzureOpenAI(
-            azure_endpoint=end_point,
-            api_version=api_version,
-            api_key=api_key,
-        )
+        self.model = os.environ.get("MINIO3_REWARD_MODEL", "gpt-4o-2024-11-20")
+        default_provider = "openai" if os.environ.get("OPENAI_API_KEY") else "azure"
+        self.provider = os.environ.get("MINIO3_REWARD_PROVIDER", default_provider)
+        if self.provider == "openai":
+            self.client = openai.OpenAI(
+                api_key=api_key or os.environ.get("OPENAI_API_KEY"),
+                base_url=endpoint or os.environ.get("OPENAI_BASE_URL"),
+            )
+        elif self.provider == "azure":
+            self.client = openai.AzureOpenAI(
+                azure_endpoint=endpoint or os.environ.get("END_POINT"),
+                api_version=os.environ.get("API_VERSION"),
+                api_key=api_key or os.environ.get("API_KEY"),
+            )
+        else:
+            raise ValueError("MINIO3_REWARD_PROVIDER must be 'openai' or 'azure'")
 
     def query(
         self, images, prompt: str, system_prompt: str = None, max_retries=5, initial_delay=3
@@ -64,7 +72,7 @@ class GPT4VisionClient:
         while attempt < max_retries:
             try:
                 response = self.client.chat.completions.create(
-                    model="gpt-4o-2024-11-20",
+                    model=self.model,
                     messages=messages,
                     temperature=min(0.2*attempt, 1.0),
                     max_tokens=16384,
