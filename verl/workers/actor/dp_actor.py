@@ -17,7 +17,7 @@ Single Process Actor
 
 import itertools
 import numpy as np
-from typing import Iterable, Tuple
+from typing import Iterable, Optional, Tuple
 
 import torch
 from torch import nn
@@ -59,13 +59,16 @@ class DataParallelPPOActor(BasePPOActor):
         # add image processor
         self.processor = hf_processor(config.model_local_path)
 
-    def _forward_micro_batch(self, micro_batch, temperature) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _forward_micro_batch(
+        self, micro_batch, temperature, *, compute_entropy: bool = True
+    ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
         """
-        Returns: 
-            entropy: # (bs, response_len)
-            log_probs: # (bs, response_len)
+        Returns:
+            entropy: (bs, response_len) when requested, otherwise None
+            log_probs: (bs, response_len)
         """
         response_length = micro_batch['responses'].size(-1)
+        entropy = None
         multi_modal_inputs = {}
         if 'multi_modal_inputs' in micro_batch:
             for key in micro_batch['multi_modal_inputs'][0].keys():
@@ -117,8 +120,7 @@ class DataParallelPPOActor(BasePPOActor):
 
                 logits_rmpad.div_(temperature)
 
-                # compute entropy
-                entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)  # ((total_nnz / sp) + pad)
+                entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad) if compute_entropy else None
 
                 # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                 log_probs = logprobs_from_logits(logits=logits_rmpad, labels=input_ids_rmpad_rolled)
@@ -127,23 +129,25 @@ class DataParallelPPOActor(BasePPOActor):
                 if self.use_ulysses_sp:
                     # gather and unpad for the ulysses sp
                     log_probs = gather_outpus_and_unpad(log_probs, gather_dim=0, unpad_dim=0, padding_size=pad_size)
-                    entropy_rmpad = gather_outpus_and_unpad(entropy_rmpad,
-                                                            gather_dim=0,
-                                                            unpad_dim=0,
-                                                            padding_size=pad_size)
                 # pad back to (bsz, seqlen)
-                full_entropy = pad_input(hidden_states=entropy_rmpad.unsqueeze(-1),
-                                         indices=indices,
-                                         batch=batch_size,
-                                         seqlen=seqlen)
                 full_log_probs = pad_input(hidden_states=log_probs.unsqueeze(-1),
                                            indices=indices,
                                            batch=batch_size,
                                            seqlen=seqlen)
 
                 # only return response part:
-                entropy = full_entropy.squeeze(-1)[:, -response_length - 1:-1]  # (bsz, response_length)
                 log_probs = full_log_probs.squeeze(-1)[:, -response_length - 1:-1]  # (bsz, response_length)
+                if entropy_rmpad is not None:
+                    if self.use_ulysses_sp:
+                        entropy_rmpad = gather_outpus_and_unpad(entropy_rmpad,
+                                                                gather_dim=0,
+                                                                unpad_dim=0,
+                                                                padding_size=pad_size)
+                    full_entropy = pad_input(hidden_states=entropy_rmpad.unsqueeze(-1),
+                                             indices=indices,
+                                             batch=batch_size,
+                                             seqlen=seqlen)
+                    entropy = full_entropy.squeeze(-1)[:, -response_length - 1:-1]
 
             else:  # not using rmpad and no ulysses sp
                 output = self.actor_module(input_ids=input_ids,
@@ -155,7 +159,8 @@ class DataParallelPPOActor(BasePPOActor):
                 logits.div_(temperature)
                 logits = logits[:, -response_length - 1:-1, :]  # (bsz, response_length, vocab_size)
                 log_probs = logprobs_from_logits(logits, micro_batch['responses'])
-                entropy = verl_F.entropy_from_logits(logits)  # (bsz, response_length)
+                if compute_entropy:
+                    entropy = verl_F.entropy_from_logits(logits)
 
             return entropy, log_probs
 
@@ -221,7 +226,7 @@ class DataParallelPPOActor(BasePPOActor):
                 micro_batch = {**micro_batch.batch, **micro_batch.non_tensor_batch}
 
             with torch.no_grad():
-                _, log_probs = self._forward_micro_batch(micro_batch, temperature=temperature)
+                _, log_probs = self._forward_micro_batch(micro_batch, temperature=temperature, compute_entropy=False)
             log_probs_lst.append(log_probs)
         log_probs = torch.concat(log_probs_lst, dim=0)
 
@@ -238,6 +243,7 @@ class DataParallelPPOActor(BasePPOActor):
         self.actor_module.train()
 
         temperature = data.meta_info['temperature']  # temperature must be in the data.meta_info to avoid slient error
+        entropy_coeff = self.config.entropy_coeff
         select_keys = ['responses', 'input_ids', 'attention_mask', 'position_ids', 'old_log_probs', 'advantages']
         crop_loss_weight = data.meta_info.get('crop_credit_loss_weight')
         use_countercredit = crop_loss_weight is not None
@@ -340,12 +346,9 @@ class DataParallelPPOActor(BasePPOActor):
                     clip_ratio = self.config.clip_ratio
                     clip_ratio_low = self.config.clip_ratio_low if self.config.clip_ratio_low is not None else clip_ratio
                     clip_ratio_high = self.config.clip_ratio_high if self.config.clip_ratio_high is not None else clip_ratio
-                    entropy_coeff = self.config.entropy_coeff
-
-                    # all return: (bsz, response_length)
-                    entropy, log_prob = self._forward_micro_batch(micro_batch=data, temperature=temperature)
-
-                    # print(f"log_prob.shape: {log_prob.shape}, log_prob.mean(): {log_prob.mean()}, entropy.shape: {entropy.shape}, entropy.mean(): {entropy.mean()}, response_mask.shape: {response_mask.shape}, response_mask.sum(): {response_mask.sum()}")
+                    entropy, log_prob = self._forward_micro_batch(
+                        micro_batch=data, temperature=temperature, compute_entropy=(entropy_coeff != 0),
+                    )
 
                     if use_countercredit:
                         pg_loss, trajectory_loss, crop_loss, pg_clipfrac, ppo_kl = core_algos.compute_countercredit_policy_loss(
@@ -378,13 +381,10 @@ class DataParallelPPOActor(BasePPOActor):
                             scale=self.config.policy_loss.scale,
                         )
 
-                    # compute entropy loss from entropy
-                    entropy_loss = verl_F.masked_mean(entropy, response_mask)
-
-                    # compute policy loss
-                    policy_loss = pg_loss - entropy_loss * entropy_coeff
-
-                    # print(f"pg_loss.shape: {pg_loss.shape}, pg_loss.mean(): {pg_loss.mean()}, entropy_loss.shape: {entropy_loss.shape}, entropy_loss.mean(): {entropy_loss.mean()}, ppo_kl.shape: {ppo_kl.shape}, ppo_kl.mean(): {ppo_kl.mean()}")
+                    policy_loss = pg_loss
+                    if entropy is not None:
+                        entropy_loss = verl_F.masked_mean(entropy, response_mask)
+                        policy_loss = policy_loss - entropy_loss * entropy_coeff
 
                     if self.config.use_kl_loss:
                         ref_log_prob = data['ref_log_prob']
@@ -408,13 +408,14 @@ class DataParallelPPOActor(BasePPOActor):
                     loss.backward()
 
                     data = {
-                        'actor/entropy_loss': entropy_loss.detach().item(),
                         'actor/pg_loss': pg_loss.detach().item(),
                         'actor/pg_clipfrac': pg_clipfrac.detach().item(),
                         'actor/ppo_kl': ppo_kl.detach().item(),
                         'actor/log_prob_mean': log_prob.mean().detach().item(),
-                        'actor/entropy_mean': entropy.mean().detach().item()
                     }
+                    if entropy is not None:
+                        data['actor/entropy_loss'] = entropy_loss.detach().item()
+                        data['actor/entropy_mean'] = entropy.mean().detach().item()
                     if use_countercredit:
                         data['actor/trajectory_pg_loss'] = trajectory_loss.detach().item()
                         data['actor/crop_pg_loss'] = crop_loss.detach().item()
