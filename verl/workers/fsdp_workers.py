@@ -82,6 +82,8 @@ class ActorRolloutRefWorker(Worker):
     def __init__(self, config: DictConfig, role: str):
         super().__init__()
         self.config = config
+        self._sync_crop_probes = (config.rollout.name == 'vllm_multi_turn_tool_call'
+                                  and config.rollout.get('crop_credit_probes', 0) > 0)
         import torch.distributed
         if not torch.distributed.is_initialized():
             torch.distributed.init_process_group(backend="nccl")
@@ -476,7 +478,9 @@ class ActorRolloutRefWorker(Worker):
                                                                device_mesh=rollout_device_mesh)
             log_gpu_memory_usage('After building sharding manager', logger=None)
 
-        if self.config.rollout.mode == "sync":
+        # Crop-probe rollouts load actor weights with vLLM's native HF mapping
+        # in the sharding manager before each batch.
+        if self.config.rollout.mode == "sync" and not self._sync_crop_probes:
             log_gpu_memory_usage('Before state_dict() in sharding manager memory', logger=logger)
             params = self.actor_module_fsdp.state_dict()
             log_gpu_memory_usage('After state_dict() in sharding manager memory', logger=logger)
@@ -636,10 +640,8 @@ class ActorRolloutRefWorker(Worker):
                 if self.generation_config is not None else self.tokenizer.pad_token_id,
         }
         prompts.meta_info.update(meta_info)
-        sync_crop_probes = (self.config.rollout.name == 'vllm_multi_turn_tool_call'
-                            and self.config.rollout.get('crop_credit_probes', 0) > 0)
         # Use the actor weights for both generation and probing on this batch.
-        with self.rollout_sharding_manager if sync_crop_probes else nullcontext():
+        with self.rollout_sharding_manager if self._sync_crop_probes else nullcontext():
             log_gpu_memory_usage('After entering rollout sharding manager', logger=logger)
             prompts = self.rollout_sharding_manager.preprocess_data(prompts)
             output = self.rollout.generate_sequences(prompts=prompts)
