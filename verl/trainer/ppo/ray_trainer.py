@@ -246,7 +246,8 @@ def build_crop_action_loss_inputs(crop_calls, response_mask):
 
 
 @torch.no_grad()
-def compute_countercredit_advantage(data: DataProto, config, group_size, step, acc_reward_weight):
+def compute_countercredit_advantage(data: DataProto, config, group_size, step, acc_reward_weight,
+                                   round_reward_means=None):
     response_length = data.batch['responses'].size(-1)
     response_mask = (data.batch['attention_mask'][:, -response_length:].bool()
                      & data.batch['multi_turn_response_mask'][:, -response_length:].bool())
@@ -257,7 +258,7 @@ def compute_countercredit_advantage(data: DataProto, config, group_size, step, a
         raise ValueError("CounterCredit requires binary answer outcomes from the accuracy reward")
     outcomes = correct.float()
 
-    permutation_rng = np.random.default_rng([config.permutation_seed, step]) if config.assignment == 'C' else None
+    permutation_rng = np.random.default_rng([config.permutation_seed, step]) if config.assignment in ('C', 'D') else None
     calls = data.non_tensor_batch['crop_calls']
     labeled_calls = np.empty(len(calls), dtype=object)
     feedbacks = []
@@ -265,6 +266,7 @@ def compute_countercredit_advantage(data: DataProto, config, group_size, step, a
         feedback, labeled_calls[row] = core_algos.compute_crop_call_credit(
             calls[row], is_correct, epsilon=config.epsilon, gamma=config.gamma, rho=config.rho, cap=config.cap,
             assignment=config.assignment, permutation_rng=permutation_rng,
+            round_reward_means=round_reward_means,
         )
         feedbacks.append(feedback)
 
@@ -545,8 +547,10 @@ class RayPPOTrainer(object):
                 raise ValueError("CounterCredit requires the FSDP actor with token-level PPO clipping")
             if not math.isfinite(config.data.acc_reward_weight) or config.data.acc_reward_weight <= 0:
                 raise ValueError("CounterCredit requires a positive accuracy reward weight")
-            if crop_credit.assignment not in ('A', 'B', 'C'):
-                raise ValueError("CounterCredit assignment must be A, B, or C")
+            if crop_credit.assignment not in ('A', 'B', 'C', 'D'):
+                raise ValueError("CounterCredit assignment must be A, B, C, or D")
+            if crop_credit.assignment == 'D' and not crop_credit.round_reward_means_file:
+                raise ValueError("The round control requires means estimated on frozen training rollouts")
             parameters = (crop_credit.epsilon, crop_credit.gamma, crop_credit.rho, crop_credit.cap,
                           crop_credit.std_floor, crop_credit.get('local_loss_weight', 1.0))
             if (not all(math.isfinite(value) and value >= 0 for value in parameters)
@@ -578,10 +582,10 @@ class RayPPOTrainer(object):
                                      config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu,
                                      "actor_rollout_ref.actor")
 
-            # reference: log_prob_micro_batch_size vs. log_prob_micro_batch_size_per_gpu
-            check_mutually_exclusive(config.actor_rollout_ref.ref.log_prob_micro_batch_size,
-                                     config.actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu,
-                                     "actor_rollout_ref.ref")
+            if self.use_reference_policy:
+                check_mutually_exclusive(config.actor_rollout_ref.ref.log_prob_micro_batch_size,
+                                         config.actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu,
+                                         "actor_rollout_ref.ref")
 
             #  The rollout section also has log_prob_micro_batch_size vs. log_prob_micro_batch_size_per_gpu
             check_mutually_exclusive(config.actor_rollout_ref.rollout.log_prob_micro_batch_size,
@@ -1147,26 +1151,26 @@ class RayPPOTrainer(object):
         print("init 1111111 ")
 
 
-    def _save_checkpoint(self):
-        # path: given_path + `/global_step_{global_steps}` + `/actor`
+    def _save_checkpoint(self, completed_step=None):
+        step = self.global_steps if completed_step is None else completed_step
         local_global_step_folder = os.path.join(self.config.trainer.default_local_dir,
-                                                f'global_step_{self.global_steps}')
+                                                f'global_step_{step}')
         actor_local_path = os.path.join(local_global_step_folder, 'actor')
 
         actor_remote_path = None if self.config.trainer.default_hdfs_dir is None else os.path.join(
-            self.config.trainer.default_hdfs_dir, f'global_step_{self.global_steps}', 'actor')
+            self.config.trainer.default_hdfs_dir, f'global_step_{step}', 'actor')
         self.actor_rollout_wg.save_checkpoint(actor_local_path,
                                               actor_remote_path,
-                                              self.global_steps,
+                                              step,
                                               remove_previous_ckpt=self.config.trainer.remove_previous_ckpt_in_save)
 
         if self.use_critic:
             critic_local_path = os.path.join(local_global_step_folder, 'critic')
             critic_remote_path = None if self.config.trainer.default_hdfs_dir is None else os.path.join(
-                self.config.trainer.default_hdfs_dir, f'global_step_{self.global_steps}', 'critic')
+                self.config.trainer.default_hdfs_dir, f'global_step_{step}', 'critic')
             self.critic_wg.save_checkpoint(critic_local_path,
                                            critic_remote_path,
-                                           self.global_steps,
+                                           step,
                                            remove_previous_ckpt=self.config.trainer.remove_previous_ckpt_in_save)
 
         # save dataloader
@@ -1178,7 +1182,7 @@ class RayPPOTrainer(object):
         local_latest_checkpointed_iteration = os.path.join(self.config.trainer.default_local_dir,
                                                            'latest_checkpointed_iteration.txt')
         with open(local_latest_checkpointed_iteration, 'w') as f:
-            f.write(str(self.global_steps))
+            f.write(str(step))
 
     def _load_checkpoint(self):
         if self.config.trainer.resume_mode == 'disable':
@@ -1396,7 +1400,7 @@ class RayPPOTrainer(object):
         self._load_checkpoint()
 
         # perform validation before training
-        # currently, we only support validation using the reward_function.
+        # currently, we only support validation using the reward_function.record time
         if self.val_reward_fn is not None and self.config.trainer.get('val_before_train', True) and self.config.trainer.test_freq != -1:
             val_metrics = self._validate()
             pprint(f'Initial validation metrics: {val_metrics}')
@@ -1411,6 +1415,17 @@ class RayPPOTrainer(object):
         num_prompt_in_batch = 0
         num_gen_batches = 0
         use_countercredit = self.config.algorithm.adv_estimator == AdvantageEstimator.COUNTERCREDIT
+        round_reward_means = None
+        # Round-Controlled Experiment D
+        if use_countercredit and self.config.algorithm.crop_credit.assignment == 'D':
+            crop_credit = self.config.algorithm.crop_credit
+            with open(crop_credit.round_reward_means_file) as source:
+                round_priors = json.load(source)
+            if 'epsilon' in round_priors and not math.isclose(round_priors['epsilon'], crop_credit.epsilon):
+                raise ValueError('The frozen round rewards and online training must use the same crop credit threshold')
+            round_reward_means = round_priors['means']
+            if not round_reward_means:
+                raise ValueError('The frozen training rollouts contain no estimates by scorable round')
         statistics_dict = self._initialize_statistics_dict()
         for epoch in range(self.config.trainer.total_epochs):
             prev = time.time()
@@ -1451,6 +1466,7 @@ class RayPPOTrainer(object):
                 gen_batch.meta_info['use_tool_reward_weight'] = self.config.data.use_tool_reward_weight
                 gen_batch.meta_info['rejection_sample'] = self.config.trainer.rejection_sample
                 gen_batch.meta_info['countercredit'] = use_countercredit
+                gen_batch.meta_info['rollout_step'] = self.global_steps
 
                 with _timer('step', timing_raw):
                     # generate a batch
@@ -1578,10 +1594,14 @@ class RayPPOTrainer(object):
                         self._add_exceed_statistics(batch, metrics)
                         self._update_metrics(statistics_dict, metrics)
                         if use_countercredit:
+                            all_calls = [call for trajectory in batch.non_tensor_batch['crop_calls'] for call in trajectory]
+                            metrics['crop_credit/probe_worker_seconds'] = sum(call.get('probe_seconds', 0.0) for call in all_calls)
+                            metrics['crop_credit/probe_conditions'] = sum(call.get('probe_conditions', 0) for call in all_calls)
+                            metrics['crop_credit/scored_calls'] = sum(call.get('probe_status') == 'scored' for call in all_calls)
                             # Assign crop advantages in rollout order before balancing changes the row order.
                             batch = compute_countercredit_advantage(
                                 batch, self.config.algorithm.crop_credit, self.config.actor_rollout_ref.rollout.n,
-                                self.global_steps, self.config.data.acc_reward_weight,
+                                self.global_steps, self.config.data.acc_reward_weight, round_reward_means,
                             )
                             self._balance_batch(batch, metrics=metrics)
                         else:
@@ -1655,14 +1675,13 @@ class RayPPOTrainer(object):
 
                 prev = time.time()
                 if self.global_steps >= self.total_training_steps:
-
-                    # perform validation after training
+                    # Persist the last completed update before running final validation.
+                    if self.config.trainer.save_freq > 0 and \
+                            (self.global_steps - 1) % self.config.trainer.save_freq != 0:
+                        with _timer('save_checkpoint', timing_raw):
+                            self._save_checkpoint(completed_step=self.global_steps - 1)
                     if self.val_reward_fn is not None:
                         val_metrics = self._validate()
                         pprint(f'Final validation metrics: {val_metrics}')
                         logger.log(data=val_metrics, step=self.global_steps)
-                    if self.config.trainer.save_freq > 0 and \
-                            (self.global_steps - 1) % self.config.trainer.save_freq != 0:
-                        with _timer('save_checkpoint', timing_raw):
-                            self._save_checkpoint()
                     return

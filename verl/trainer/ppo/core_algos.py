@@ -181,7 +181,8 @@ def compute_grpo_outcome_advantage(token_level_rewards: torch.Tensor,
     return scores, scores
 
 
-def compute_crop_call_credit(calls, correct, *, epsilon, gamma, rho, cap, assignment, permutation_rng):
+def compute_crop_call_credit(calls, correct, *, epsilon, gamma, rho, cap, assignment, permutation_rng,
+                             round_reward_means=None):
     """Price a trajectory's calls and assign its centered crop rewards."""
     labeled_calls = []
     scored_calls = []
@@ -197,6 +198,7 @@ def compute_crop_call_credit(calls, correct, *, epsilon, gamma, rho, cap, assign
             reward = capped_total - paid
             paid = capped_total
         elif call['status'] in ('success', 'failed'):
+            # Calls blocked by the rollout budget never reached the tool.
             charged_calls += 1
 
         labeled_call = dict(call, verified=verified, crop_reward=reward,
@@ -210,6 +212,16 @@ def compute_crop_call_credit(calls, correct, *, epsilon, gamma, rho, cap, assign
         advantages = [call['crop_reward'] - mean_reward for call in scored_calls]
         if assignment == 'C':
             assigned_advantages = permutation_rng.permutation(advantages).tolist()
+        elif assignment == 'D':
+            means = (round_reward_means or {}).get(str(len(scored_calls)), [0.0] * len(scored_calls))
+            if len(means) != len(scored_calls):
+                raise ValueError('Round reward priors must contain one mean per scorable call')
+            # Python's stable sort retains the uniformly permuted order for equal means.
+            priority = sorted(permutation_rng.permutation(len(scored_calls)).tolist(),
+                              key=means.__getitem__, reverse=True)
+            assigned_advantages = [0.0] * len(scored_calls)
+            for position, advantage in zip(priority, sorted(advantages, reverse=True)):
+                assigned_advantages[position] = advantage
         elif assignment == 'B':
             assigned_advantages = advantages
         else:
