@@ -46,6 +46,21 @@ def main_task(config, compute_score=None):
         OmegaConf.update(config["actor_rollout_ref"], "data", config["data"], merge=False)
         OmegaConf.update(config["actor_rollout_ref"], "reward_model", config["reward_model"], merge=False)
 
+    crop_credit = config.algorithm.get('crop_credit')
+    if crop_credit and crop_credit.get('calibration_file'):
+        import json
+
+        with open(crop_credit.calibration_file) as source:
+            calibration = json.load(source)
+        selected = calibration['selected']
+        epsilon = calibration['epsilon']
+        if (epsilon != selected['epsilon'] or not 0.05 <= epsilon <= 1
+                or not 0 <= selected['rate'] <= calibration['false_verification_limit'] <= 0.03):
+            raise ValueError('Invalid development threshold calibration')
+        if config.actor_rollout_ref.rollout.crop_credit_probes != calibration['reference_probes']:
+            raise ValueError('Training must use the calibrated number of random reference patches')
+        crop_credit.epsilon = epsilon
+
     pprint(OmegaConf.to_container(config, resolve=True))  # resolve=True will eval symbol values
     OmegaConf.resolve(config)
 
@@ -152,6 +167,7 @@ def main_task(config, compute_score=None):
         import copy
         gpt_extra_info = copy.deepcopy(extra_info)
         gpt_extra_info['general_qa_reward_fn'] = config.data.get("gpt_general_qa_reward_fn", "general_qa_tool")
+        gpt_extra_info['gpt_multiple_choice'] = config.data.get("gpt_multiple_choice", False)
         gpt_reward_fn = NaiveMultiThreadsToolRewardManager(tokenizer=tokenizer, num_examine=0, compute_score=compute_score, mode="train", extra_info=gpt_extra_info, gpt_threads=config.data.get("gpt_threads", 100))
         val_gpt_reward_fn = NaiveMultiThreadsToolRewardManager(tokenizer=tokenizer, num_examine=1, compute_score=compute_score, mode="val", extra_info=gpt_extra_info, gpt_threads=config.data.get("gpt_threads", 100))
 
