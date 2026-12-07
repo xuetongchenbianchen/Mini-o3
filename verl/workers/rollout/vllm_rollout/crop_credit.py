@@ -4,15 +4,13 @@ import hashlib
 import json
 import math
 import random
-import re
 
+from verl.utils.reward_score.general_qa_tool_mc import FOUR_CHOICE_LABELS as OPTIONS, four_choice_options
 
-OPTIONS = "ABCD"
 ANSWER_REQUEST = (
     "Answer the original question now with a single option letter (A, B, C, or D)."
     "<|im_end|>\n<|im_start|>assistant\n<answer>\n"
 )
-OPTION_LINE = re.compile(r"(?:^|(?<=[?:？：]))[ \t]*\(?([A-D])[.)、:：][ \t]*\S", re.MULTILINE)
 
 
 def correct_option(raw_prompt, ground_truth):
@@ -22,7 +20,7 @@ def correct_option(raw_prompt, ground_truth):
         user_text = next((turn["content"] for turn in reversed(raw_prompt) if turn["role"] == "user"), "")
     if isinstance(ground_truth, str) and isinstance(user_text, str):
         letter = ground_truth.strip().upper()
-        if len(letter) == 1 and letter in OPTIONS and set(OPTION_LINE.findall(user_text)) == set(OPTIONS):
+        if len(letter) == 1 and letter in OPTIONS and four_choice_options(user_text):
             return OPTIONS.index(letter)
     return None
 
