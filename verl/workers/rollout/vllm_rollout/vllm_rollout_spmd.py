@@ -483,10 +483,11 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                 file_name = f"observation_{turn_idx}_original_image.jpg"
             original_image.save(os.path.join(save_directory, file_name))
         if resize_image is not None:
+            extension = 'png' if self.config.get('save_lossless_observations', False) else 'jpg'
             if turn_idx == -1:
-                file_name = "resized_image.jpg"
+                file_name = f"resized_image.{extension}"
             else:
-                file_name = f"observation_{turn_idx}_resized_image.jpg"
+                file_name = f"observation_{turn_idx}_resized_image.{extension}"
             resize_image.save(os.path.join(save_directory, file_name))
 
     def vllm_inference(self, idx_to_gen, do_sample=True, request_seeds=None):
@@ -536,18 +537,19 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
 
     def _crop_parameter_positions(self, response_ids, decoded_response, grounding_match):
         """Locate the coordinate values and source in the actual sampled tokens."""
-        bbox_start = grounding_match.start(1)
+        bbox_start = grounding_match.start('bbox')
         coordinate_pattern = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
         spans = [(bbox_start + value.start(), bbox_start + value.end())
-                 for value in re.finditer(coordinate_pattern, grounding_match.group(1))]
+                 for value in re.finditer(coordinate_pattern, grounding_match['bbox'])]
         if len(spans) != 4:
             return []
-        spans.append(grounding_match.span(2))
+        spans.append(grounding_match.span('source'))
+        first_parameter_start = min(start for start, _ in spans)
         positions = []
         for index, start, end in self._decoded_crop_suffix_spans(response_ids, decoded_response):
             if any(start < span_end and span_start < end for span_start, span_end in spans):
                 positions.append(index)
-            if start <= spans[0][0]:
+            if start <= first_parameter_start:
                 return positions[::-1]
         return []
 
@@ -598,10 +600,15 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                 continue
             now_score, real_score, *random_scores = scores
             decision_value = real_score - now_score
-            evidence_value = real_score - sum(random_scores) / len(random_scores)
+            calibration = self.config.get('crop_credit_null_probe', False)
+            reference_scores = random_scores[:-1] if calibration else random_scores
+            reference = sum(reference_scores) / len(reference_scores)
+            evidence_value = real_score - reference
             call.update(probe_status='scored', u_now=now_score, u_real=real_score, u_random=random_scores,
                         random_boxes=boxes, decision_value=decision_value, evidence_value=evidence_value,
                         q=min(decision_value, evidence_value))
+            if calibration:
+                call['null_q'] = min(decision_value, random_scores[-1] - reference)
 
     def post_process(self, prefix_prompt_lengths, vllm_inputs, multi_turn_response_mask, idx, attention_mask, position_ids,
                      input_prompt_generation_mask, crop_calls=None):
@@ -763,7 +770,8 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                         assert len(image_size_used) == 1
                         image_size_used_list.append([image_size_used[0], ])
                     vllm_inputs.append(
-                        {'prompt_token_ids': deepcopy(raw_prompt_ids), 'multi_modal_data': deepcopy(multi_modal_data)} # raw_prompt_ids: list
+                        {'prompt_token_ids': [int(token_id) for token_id in raw_prompt_ids],
+                         'multi_modal_data': deepcopy(multi_modal_data)}
                     )
                     multi_turn_response_mask.append(
                         [torch.zeros(prefix_length, dtype=attention_mask.dtype, device=attention_mask.device)], # USER, Mark as 0
@@ -895,7 +903,16 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                         try:
                             action, match = parse_grounding_call(decoded_resp_)
                             crop_call.update(action)
-                            tool_type, args = prepare_grounding_inputs_multi_turn([action], observations_list[i_gen], image_size_used_list[i_gen], use_relative_coordinates=self.config.use_relative_coordinates)
+                            # The prompt numbers observations by turn. Failed calls leave gaps in those numbers.
+                            observation_indices = {
+                                call['turn_index'] + 1: call['observation_index']
+                                for call in crop_calls[i_gen] if call['status'] == 'success'
+                            }
+                            tool_type, args = prepare_grounding_inputs_multi_turn(
+                                [action], observations_list[i_gen], image_size_used_list[i_gen],
+                                use_relative_coordinates=self.config.use_relative_coordinates,
+                                observation_indices=observation_indices,
+                            )
                         except Exception as e:
                             print(str(e))
                             error_info = str(e)
@@ -913,7 +930,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                             "error_info": error_info,
                         }
                         if probe_contexts is not None and tool_type == 'grounding':
-                            call_start = decoded_resp_.rfind('<grounding>', 0, match.start(1))
+                            call_start = decoded_resp_.rfind('<grounding>', 0, match.start())
                             probe_prefixes[i_gen] = (
                                 prefix_prompt_lengths[i_gen] + response_start,
                                 self._before_crop_ids(response_, decoded_resp_, call_start),
@@ -1103,8 +1120,7 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
                             }
                             self.save_traj_and_obs(os.path.join(save_dir, doc_id_list[i_gen_]), json_dict=json_line)
                 
-                # update pbar
-                pbar.update(worker_trajs_count - len(to_generate))
+                pbar.update(len(idx_to_gen) - len(to_generate))
                 # update iteration count
                 current_iteration += 1
 
@@ -1128,11 +1144,14 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
             scorer = CropCreditScorer(self.tokenizer, self.inference_engine,
                                      SamplingParams(temperature=0, max_tokens=1, logprobs=0, detokenize=False),
                                      self.config.vllm_infer_batch_size)
+            rollout_step = prompts.meta_info.get('rollout_step')
             for index, contexts in enumerate(probe_contexts):
                 if not contexts:
                     continue
                 gold_index = correct_option(raw_prompts[index], ground_truth_list[index])
                 seed = f"{self.config.crop_credit_probe_seed}:{data_source_list[index]}:{doc_id_list[index]}"
+                if rollout_step is not None:
+                    seed = f"{seed}:{rollout_step}"
                 self._score_crop_calls(scorer, contexts, vllm_inputs[index], observations_list[index][0], gold_index, seed)
                 if save_traj:
                     for call, *_ in contexts:
@@ -1237,7 +1256,10 @@ class vLLMRollout_MultiTurn_ToolCall(BaseRollout):
             [not re.search(r'<answer>.+?</answer>\s*$', turns[-1], re.DOTALL) for turns in first_round_responses],
             dtype=torch.bool, device=idx.device,
         ) & ~exceed_mask
-        non_tensor_batch['rounds_nums'] = np.array([len(turns) for turns in first_round_responses], dtype=object)
+        rounds_nums = np.array([len(turns) for turns in first_round_responses], dtype=object)
+        generated_tokens = (attention_mask.bool() & multi_turn_response_mask.bool()).sum(dim=-1).cpu().numpy()
+        non_tensor_batch['rounds_nums'] = rounds_nums
+        non_tensor_batch['avg_response_tokens_per_turn'] = generated_tokens / rounds_nums
 
         # all the tp ranks should contain the same data here. data in all ranks are valid
         # NOTE: .contiguous() for broadcast
@@ -1551,8 +1573,7 @@ class vLLMRollout_MultiTurn_ResizeImage(BaseRollout):
                         multi_turn_response_mask[i_gen_].append(torch.zeros(len(next_turn_prompt_ids), dtype=attention_mask.dtype, device=attention_mask.device)) # USER, Mark as 0
                     else:
                         raise NotImplementedError(f"Error info logging is not supported!")
-                # update pbar
-                pbar.update(worker_trajs_count - len(to_generate))
+                pbar.update(len(idx_to_gen) - len(to_generate))
                 # update iteration count
                 current_iteration += 1
 
