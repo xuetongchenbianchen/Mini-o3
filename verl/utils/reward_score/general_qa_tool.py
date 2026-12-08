@@ -13,6 +13,8 @@ class GPT4VisionClient:
 
     def __init__(self, endpoint=None, api_key=None):
         self.model = os.environ.get("MINIO3_REWARD_MODEL", "gpt-4o-2024-11-20")
+        self.required_response_model = None
+        self.returned_models = set()
         default_provider = "openai" if os.environ.get("OPENAI_API_KEY") else "azure"
         self.provider = os.environ.get("MINIO3_REWARD_PROVIDER", default_provider)
         if self.provider == "openai":
@@ -68,8 +70,7 @@ class GPT4VisionClient:
 
         # import pdb; pdb.set_trace()
 
-        attempt = 0
-        while attempt < max_retries:
+        for attempt in range(max_retries):
             try:
                 response = self.client.chat.completions.create(
                     model=self.model,
@@ -78,28 +79,28 @@ class GPT4VisionClient:
                     max_tokens=16384,
                     timeout=120,
                 )
+                response_model = getattr(response, "model", None)
+                if self.required_response_model and response_model != self.required_response_model:
+                    raise ValueError("Reward API returned a different model")
+                if response_model:
+                    self.returned_models.add(response_model)
 
-                response_text = response.choices[0].message.content
+                response_text = response.choices[0].message.content or ""
                 if 'score:' not in response_text.lower():
-                    raise ValueError(f"No 'score:' in response: {response}")
+                    raise ValueError("Reward API response is missing 'Score:'")
 
                 extract_score = response_text.lower().split("score:")[-1].strip().split("\n")[0].strip().split(" ")[0]
-                if "1" not in extract_score and '0' not in extract_score:
-                    raise ValueError("No '0' nor '1' in the response: {}".format(extract_score))
+                if extract_score not in ("0", "1"):
+                    raise ValueError("Reward API response is missing a 0 or 1 score")
 
                 return extract_score
-            except openai.RateLimitError as e:
-                print(str(e))
-                time.sleep(3)
-                continue
-            except Exception as e:
-                print("="*100)
-                print(str(e))
-                print("messages: ", messages)
-                print("="*100)
-                delay = 1
-                time.sleep(delay)
-            attempt += 1
+            except Exception as error:
+                status = getattr(error, "status_code", None)
+                detail = f", HTTP {status}" if isinstance(status, int) else ""
+                print(f"Reward API attempt {attempt + 1}/{max_retries} failed "
+                      f"({type(error).__name__}{detail})", flush=True)
+                if attempt + 1 < max_retries:
+                    time.sleep(3 if isinstance(error, openai.RateLimitError) else 1)
         print(f"Warning: Failed after {max_retries} attempts")
         return ""
 
@@ -288,7 +289,35 @@ def grounding_format_reward(predict_str_list: list, extra_info: dict = None):
     return format_score, tool_call_count
 
 
+def judge_multiple_choice(prompt, predict_str_list, ground_truth):
+    from .general_qa_tool_mc import extract_final_answer, four_choice_options
+
+    answer = extract_final_answer(predict_str_list)
+    if answer is None:
+        return 0.0
+
+    correct_label = ground_truth.strip().upper()
+    choices = four_choice_options(prompt)
+    if correct_label not in choices:
+        raise ValueError("GPT multiple-choice judging requires four labeled options and a correct option letter")
+    reference = f"{correct_label}. {choices[correct_label]}"
+    system_prompt = SYSTEM_PROMPT + (
+        "\nFor multiple-choice questions, accept the correct letter by itself or equivalent correct option text "
+        "by itself. Ignore punctuation that only formats the answer. If the prediction gives both a letter "
+        "and answer text, both must match the correct option. A correct letter accompanied by incorrect "
+        "answer text earns Score: 0. Preserve punctuation and symbols that change the meaning of an answer."
+    )
+    query = QUERY_PROMPT.format(question=prompt, ground_truth=reference, prediction=answer)
+    verdict = client.query(images=[], prompt=query, system_prompt=system_prompt)
+    if verdict not in ("0", "1"):
+        raise RuntimeError("Mini-o3 GPT judge did not return a 0 or 1 verdict after retries")
+    return float(verdict)
+
+
 def inner_acc_reward(prompt: str, predict_str_list: list, original_answer: str, use_gpt=False, gpt_extract_answer=False, extra_info=None):
+    if (extra_info or {}).get("gpt_multiple_choice", False):
+        return judge_multiple_choice(prompt, predict_str_list, original_answer)
+
     original_predict_str = ' '.join(predict_str_list)
     if gpt_extract_answer:
         if extra_info['extract_answer_tags'] == 'split':

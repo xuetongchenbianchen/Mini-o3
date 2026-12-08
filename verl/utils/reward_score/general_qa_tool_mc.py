@@ -1,4 +1,25 @@
 import re
+import unicodedata
+
+
+FOUR_CHOICE_LABELS = 'ABCD'
+OPTION_LINE = re.compile(r'(?:^|(?<=[?:？：]))[ \t]*\(?([A-D])[.)、:：][ \t]*(\S[^\r\n]*)', re.MULTILINE)
+NON_ANSWER_BLOCK = re.compile(r'<(think|grounding|tool_call)>.*?(?:</\1>|\Z)', re.IGNORECASE | re.DOTALL)
+ANSWER_LABEL = re.compile(r'^(?:\(([A-Z])\)|([A-Z])(?:[ \t]*[.):、]|$))', re.IGNORECASE | re.ASCII)
+
+
+def four_choice_options(prompt):
+    """Read the option text only when all four labels appear exactly once."""
+    if not isinstance(prompt, str):
+        return {}
+    choices = OPTION_LINE.findall(prompt)
+    if len(choices) == len(FOUR_CHOICE_LABELS) and {label for label, _ in choices} == set(FOUR_CHOICE_LABELS):
+        return dict(choices)
+    return {}
+
+
+def option_text_key(text):
+    return ' '.join(unicodedata.normalize('NFKC', text).casefold().split())
 
 def is_valid_direct_answer(response, direct_answer_format) -> bool:
     """
@@ -191,50 +212,48 @@ def grounding_format_reward(predict_str_list: list, extra_info: dict = None):
     return format_score, tool_call_count
 
 
-def inner_acc_reward(prompt: str, predict_str_list: list, original_answer: str, use_gpt=False, gpt_extract_answer=False, extra_info=None):
-
-    original_answer = original_answer.strip()
+def extract_final_answer(predict_str_list):
+    """Extract the final generated turn's answer when its tags are complete."""
     if isinstance(predict_str_list, list):
-        predict_str = predict_str_list[-1].strip()
+        if not predict_str_list:
+            return None
+        response = predict_str_list[-1]
     else:
-        assert isinstance(predict_str_list, str)
-        predict_str = predict_str_list.strip()
-    
-    # extract_answer_pattern = r'<answer>(.*?)</answer>'
-    # match = re.search(extract_answer_pattern, predict_str, re.DOTALL)
-    extract_answer_pattern = re.compile(r'<answer>(.*?)</answer>', re.DOTALL)
-    matches = extract_answer_pattern.findall(predict_str)
-    if len(matches) > 0:
-        predict_str = matches[-1]
-    else:
+        response = predict_str_list
+
+    response = NON_ANSWER_BLOCK.sub(' ', response)
+    answer_blocks = re.split(r'<answer>', response, flags=re.IGNORECASE)
+    if len(answer_blocks) == 1:
+        return None
+    answer_parts = re.split(r'</answer>', answer_blocks[-1], maxsplit=1, flags=re.IGNORECASE)
+    if len(answer_parts) == 1:
+        return None
+    return answer_parts[0].strip() or None
+
+
+def inner_acc_reward(prompt: str, predict_str_list: list, original_answer: str, use_gpt=False, gpt_extract_answer=False, extra_info=None):
+    answer = extract_final_answer(predict_str_list)
+    if answer is None:
         return 0.0
-    
-    # print(f"predict_str: {predict_str}, original_answer: {original_answer}")
+    original_answer = original_answer.strip()
+    if not re.fullmatch(r'[A-Za-z]', original_answer):
+        return float(answer == original_answer)
 
-    # exact match
-    if predict_str.strip() == original_answer:
-        return 1.0
-    
-    # match format like "(A) xxx"
-    # pattern = re.compile(r'\(([A-Z])\).*', re.DOTALL)
-    # all_matches = pattern.findall(predict_str)
-    # if len(all_matches) == 1 and all_matches[0].strip() == original_answer:
-    #     return 1.0
-    pattern = r'^\(([A-Z])\).*$'
-    match = re.match(pattern, predict_str, re.DOTALL)
-    if match and match.group(1) == original_answer:
-        return 1.0
+    gold_label = original_answer.upper()
+    normalized_answer = unicodedata.normalize('NFKC', answer)
+    if len(normalized_answer) == 1 and normalized_answer.upper() in FOUR_CHOICE_LABELS:
+        return float(normalized_answer.upper() == gold_label)
 
-    # match format like "A. xxx"
-    pattern = r'^([A-Z])\..*$'
-    match = re.match(pattern, predict_str, re.DOTALL)
-    if match and match.group(1) == original_answer:
-        return 1.0
+    answer_key = option_text_key(answer)
+    matches = [label for label, text in four_choice_options(prompt).items() if option_text_key(text) == answer_key]
+    if matches:
+        return float(matches == [gold_label])
 
-    return 0.0
+    label = ANSWER_LABEL.match(normalized_answer)
+    return float(label is not None and (label.group(1) or label.group(2)).upper() == gold_label)
 
 def acc_reward(prompt: str, predict_str_list: list, solution: str, extra_info: dict = None) -> float:
-    gpt_extract_answer = extra_info.get("gpt_extract_answer", False)
+    gpt_extract_answer = (extra_info or {}).get("gpt_extract_answer", False)
     try:
         reward = inner_acc_reward(prompt, predict_str_list, solution, use_gpt=True, gpt_extract_answer=gpt_extract_answer, extra_info=extra_info)
     except Exception as e:
@@ -243,6 +262,10 @@ def acc_reward(prompt: str, predict_str_list: list, solution: str, extra_info: d
     return reward
 
 def compute_score(prompt: str, predict_str_list: list, ground_truth: list, extra_info: dict = None) -> float:
+    if not predict_str_list:
+        return 0.0, 0.0, 0.0
+    if isinstance(predict_str_list, str):
+        predict_str_list = [predict_str_list]
     acc_reward_weight = extra_info.get('acc_reward_weight', 1.0) if extra_info else 1.0
     format_reward_weight = extra_info.get('format_reward_weight', 1.0) if extra_info else 1.0
     tool_call_penalty = 0.1
@@ -261,7 +284,7 @@ def compute_score(prompt: str, predict_str_list: list, ground_truth: list, extra
     # print("tool_call_penalty: ", tool_call_penalty)
 
     tool_penalty_factor = (1 - tool_call_penalty) if tool_call_count > 0 else 1.0
-    tool_reward = extra_info.get('use_tool_reward_weight', 0.0) if tool_call_count > 0 else 0.0
+    tool_reward = (extra_info or {}).get('use_tool_reward_weight', 0.0) if tool_call_count > 0 else 0.0
     score = tool_penalty_factor * acc_score + format_score + tool_reward
 
     # print(f"tool_penalty_factor: {tool_penalty_factor}, tool_reward: {tool_reward}, acc_score: {acc_score}, format_score: {format_score}, score: {score}")
