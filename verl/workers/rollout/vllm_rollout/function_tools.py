@@ -1,5 +1,6 @@
 import os
 import io
+import math
 import re
 from ast import literal_eval
 import torch
@@ -7,13 +8,28 @@ import numpy as np
 from PIL import Image
 
 
+_BBOX_FIELD = r'''(?:"bbox_2d"|'bbox_2d')\s*:\s*(?P<bbox>\[[^\[\]]*\])'''
+_SOURCE_FIELD = r'''(?:"source"|'source')\s*:\s*(?P<quote>["'])(?P<source>[^"']*)(?P=quote)'''
+_GROUNDING_FIELDS = tuple(
+    re.compile(r'\s*\{\s*' + r'\s*,\s*'.join(fields) + r'\s*\}\s*')
+    for fields in ((_BBOX_FIELD, _SOURCE_FIELD), (_SOURCE_FIELD, _BBOX_FIELD))
+)
+
+
 def parse_grounding_call(response):
-    pattern = r'.*<grounding>{"bbox_2d": (.*),.*"source": [\'"](.*)[\'"]}</grounding>'
-    match = re.match(pattern, response, re.DOTALL)
-    if match is None:
-        raise ValueError('The response does not contain a grounding call in the required format')
-    bbox, source = match.groups()
-    return {"bbox_2d": literal_eval(bbox), "source": source}, match
+    opening = '<grounding>'
+    start = response.rfind(opening)
+    end = response.find('</grounding>', start)
+    if start >= 0 and end >= 0:
+        for pattern in _GROUNDING_FIELDS:
+            match = pattern.fullmatch(response, start + len(opening), end)
+            if match is None:
+                continue
+            bbox = literal_eval(match['bbox'])
+            if len(bbox) != 4 or not all(type(value) in (int, float) and math.isfinite(value) for value in bbox):
+                raise ValueError('The bounding box must contain four finite coordinates')
+            return {'bbox_2d': bbox, 'source': match['source']}, match
+    raise ValueError('The response does not contain a grounding call in the required format')
 
 def crop_image(image: Image.Image, coordinates: list, image_size_used: list, resize: int=4, save_path=None):
     # Resize the image
@@ -36,7 +52,9 @@ def crop_image(image: Image.Image, coordinates: list, image_size_used: list, res
         image_crop.save(save_path.replace(".jpg", "_crop.jpg"))
     return image_crop
 
-def prepare_grounding_inputs_multi_turn(json_objects: list, observations, image_size_used_list, use_relative_coordinates=False):
+def prepare_grounding_inputs_multi_turn(json_objects: list, observations, image_size_used_list,
+                                       use_relative_coordinates=False, *, observation_indices=None):
+    """Resolve the crop source, optionally mapping displayed turn numbers to image indices."""
     assert len(json_objects) == 1
     obj = json_objects[0]
     assert "bbox_2d" in obj, f"There is no 'bbox_2d' in grounding argument: {obj}"
@@ -49,14 +67,15 @@ def prepare_grounding_inputs_multi_turn(json_objects: list, observations, image_
     if source == "original_image":
         observation_id = 0
     else:
-        pattern = "observation_([0-9]*)"
-        match = re.match(pattern, source, re.DOTALL)
-        try:
-            observation_id = int(match.group(1))
-        except Exception as e:
-            raise ValueError(f"The 'source' argument \"{source}\" does not match the pattern 'observation_([0-9]*)'.")
+        match = re.fullmatch(r'observation_([0-9]+)', source)
+        if match is None:
+            raise ValueError(f'The source "{source}" must be original_image or observation_<number>.')
+        observation_id = int(match.group(1))
+        if observation_indices is not None:
+            observation_id = observation_indices.get(observation_id)
 
-    assert observation_id < len(observations), f"Error in predicting the source observation: \"{source}\"."
+    if observation_id is None or observation_id >= len(observations):
+        raise ValueError(f"The source observation \"{source}\" is unavailable.")
     image = observations[observation_id]
 
     if use_relative_coordinates:
