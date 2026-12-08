@@ -40,7 +40,8 @@ class NaiveMultiThreadsToolRewardManager:
         self, 
         tokenizer, 
         input_ids: torch.Tensor, # 4096 + 8192
-        multi_turn_response_mask: torch.Tensor # 0,0,0,...,1,1,1,...,0,0,0,...,1,1,1
+        multi_turn_response_mask: torch.Tensor, # 0,0,0,...,1,1,1,...,0,0,0,...,1,1,1
+        attention_mask: torch.Tensor = None,
     ) -> list:
         # Tensor Method
         diff = torch.diff(multi_turn_response_mask, prepend=torch.tensor([0], device=multi_turn_response_mask.device))
@@ -50,7 +51,10 @@ class NaiveMultiThreadsToolRewardManager:
         ends = torch.where(diff_end == -1)[0]
         segments = []
         for s, e in zip(starts, ends):
-            segments.append(input_ids[s:e+1].tolist())
+            tokens = input_ids[s:e+1]
+            if attention_mask is not None:
+                tokens = tokens[attention_mask[s:e+1].bool()]
+            segments.append(tokens.tolist())
 
         # Decode each segment
         # decoded_responses = [tokenizer.decode(seg, skip_special_tokens=True) for seg in segments]
@@ -82,7 +86,8 @@ class NaiveMultiThreadsToolRewardManager:
             response_str = self.extract_responses_list(
                 self.tokenizer,
                 data_item.batch['input_ids'],
-                data_item.batch['multi_turn_response_mask']
+                data_item.batch['multi_turn_response_mask'],
+                data_item.batch['attention_mask'],
             )
         else:
             response_str = self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)
