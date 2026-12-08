@@ -25,6 +25,7 @@ data:
   extract_answer_tags: split
   general_qa_reward_fn: "v1"
   gpt_extract_answer: False
+  gpt_multiple_choice: False
   gpt_threads: 100
   gpt_general_qa_reward_fn: "general_qa_tool"
   threshold_penalty_type: "none"
@@ -210,9 +211,11 @@ algorithm:
   norm_by_importance: null
   scale: 0.25
   crop_credit:
-    assignment: A # A: trajectory only, B: matched crop credit, C: shuffled crop credit.
-    local_loss_weight: 1.0 # Beta for B and C. A always uses zero.
+    assignment: A # A: trajectory only, B: matched, C: shuffled, D: ranked by frozen training means.
+    local_loss_weight: 1.0 # Beta for B, C, and D. A always uses zero.
+    round_reward_means_file: null # Frozen training means required by D.
     epsilon: 0.05
+    calibration_file: null # Development epsilon.json overrides the initial threshold.
     gamma: 0.5
     rho: 0.05
     cap: 0.7
