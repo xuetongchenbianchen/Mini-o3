@@ -9,15 +9,15 @@ from pathlib import Path
 
 MODEL_ID = "Mini-o3/Mini-o3-7B-SFT"
 MODEL_REVISION = "cb052f4d6571d2edd2252f19191bcd33e7022512"
+DEFAULT_MIRROR = "https://hf-mirror.com"
 ROOT = Path(__file__).resolve().parents[1] / ".cache/minio3/repro"
 
 
 def fetch(url, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_name(destination.name + ".part")
-    command = ["curl", "-4", "-fsSL", "--retry", "3", "--connect-timeout", "10", "--max-time", "300"]
-    if os.environ.get("MINIO3_DIRECT_NETWORK", "1") == "1":
-        command += ["--noproxy", "*"]
+    command = ["curl", "-4", "-fsSL", "--noproxy", "*", "--retry", "3",
+               "--connect-timeout", "10", "--max-time", "300"]
     subprocess.run(command + [url, "-o", str(partial)], check=True)
     partial.replace(destination)
 
@@ -31,6 +31,13 @@ def matches(path, metadata):
     return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest() == metadata["blobId"]
 
 
+def fetch_verified(url, destination, metadata):
+    if matches(destination, metadata):
+        return
+    fetch(url, destination)
+    assert matches(destination, metadata), destination
+
+
 def dataset(name, split, count, endpoint):
     local = ROOT / "datasets" / name
     metadata_path = local / "revision.json"
@@ -39,10 +46,9 @@ def dataset(name, split, count, endpoint):
     metadata = json.loads(metadata_path.read_text())
     files = {entry["rfilename"]: entry for entry in metadata["siblings"]}
     revision = metadata["sha"]
+    download_url = f"{endpoint}/datasets/Mini-o3/{name}/resolve/{revision}"
     source = local / f"{split}.json"
-    if not matches(source, files[source.name]):
-        fetch(f"{endpoint}/datasets/Mini-o3/{name}/resolve/{revision}/{source.name}?download=true", source)
-    assert matches(source, files[source.name]), source
+    fetch_verified(f"{download_url}/{source.name}?download=true", source, files[source.name])
     rows = json.loads(source.read_text())[:count]
     assert len(rows) == count, (source, len(rows), count)
     images = sorted({image for row in rows for image in row["images"]})
@@ -51,27 +57,29 @@ def dataset(name, split, count, endpoint):
         path = Path(relative)
         assert not path.is_absolute() and ".." not in path.parts and path.parts[0] == name, relative
         remote = path.relative_to(name).as_posix()
-        target = ROOT / "datasets" / path
-        if not matches(target, files[remote]):
-            fetch(f"{endpoint}/datasets/Mini-o3/{name}/resolve/{revision}/{remote}?download=true", target)
-        assert matches(target, files[remote]), target
+        fetch_verified(f"{download_url}/{remote}?download=true", local / remote, files[remote])
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         list(pool.map(image, images))
     output = local / f"{split}_repro{count}.json"
     output.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
     print(f"Prepared {name}: {len(rows)} samples, {len(images)} verified images", flush=True)
-    return {"dataset": f"Mini-o3/{name}", "revision": revision, "samples": len(rows), "file": str(output)}
+    return {"dataset": f"Mini-o3/{name}", "revision": revision, "samples": len(rows),
+            "file": str(output), "mirror": endpoint}
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--train-count", type=int, default=64)
     parser.add_argument("--val-count", type=int, default=16)
-    parser.add_argument("--endpoint", default=os.environ.get("HF_ENDPOINT", "https://hf-mirror.com"))
+    parser.add_argument("--endpoint", help="Hugging Face-compatible mirror for the checkpoint and datasets")
+    parser.add_argument("--dataset-endpoint", help="Override the mirror for dataset downloads")
     args = parser.parse_args()
     assert args.train_count > 0 and args.val_count > 0
-    endpoint = args.endpoint.rstrip("/")
+    model_endpoint = (args.endpoint or os.environ.get("HF_ENDPOINT") or DEFAULT_MIRROR).rstrip("/")
+    dataset_endpoint = (
+        args.dataset_endpoint or os.environ.get("MINIO3_DATASET_ENDPOINT") or args.endpoint or DEFAULT_MIRROR
+    ).rstrip("/")
     model = ROOT / "models/Mini-o3-7B-SFT"
     index = model / "model.safetensors.index.json"
     ready = index.is_file() and all(
@@ -84,11 +92,11 @@ def main():
                 os.environ.pop(name, None)
         os.environ["HF_HUB_DISABLE_XET"] = "1"
         from huggingface_hub import snapshot_download
-        snapshot_download(MODEL_ID, revision=MODEL_REVISION, endpoint=endpoint, local_dir=model, max_workers=4)
+        snapshot_download(MODEL_ID, revision=MODEL_REVISION, endpoint=model_endpoint, local_dir=model, max_workers=4)
     report = {
         "model": {"id": MODEL_ID, "revision": MODEL_REVISION, "path": str(model)},
-        "train": dataset("VisualProbe_train", "train", args.train_count, endpoint),
-        "validation": dataset("VisualProbe_Easy", "val", args.val_count, endpoint),
+        "train": dataset("VisualProbe_train", "train", args.train_count, dataset_endpoint),
+        "validation": dataset("VisualProbe_Easy", "val", args.val_count, dataset_endpoint),
     }
     (ROOT / "prepared-resources.json").write_text(json.dumps(report, indent=2) + "\n")
 

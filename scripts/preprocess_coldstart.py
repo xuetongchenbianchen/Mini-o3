@@ -1,12 +1,8 @@
 import os
 import json
 import argparse
-import datasets
 from PIL import Image
 from tqdm import tqdm
-from datasets import load_dataset
-
-datasets.disable_caching()
 
 def process_and_save(item, image_save_dir):
     idx = item.pop("idx")
@@ -27,12 +23,21 @@ def process_and_save(item, image_save_dir):
     return item
 
 def main(dataset_path, output_dir):
+    for key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        os.environ.pop(key, None)
+    os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"
+    os.environ["HF_ENDPOINT"] = os.environ.get("MINIO3_DATASET_ENDPOINT", "https://hf-mirror.com").rstrip("/")
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
+
+    import datasets
+
+    datasets.disable_caching()
     image_save_dir = os.path.join(output_dir, "images")
     os.makedirs(output_dir, exist_ok=True)
     os.makedirs(image_save_dir, exist_ok=True)
     json_path = os.path.join(output_dir, "Mini-o3-Coldstart.json")
     
-    dataset = load_dataset(dataset_path, split="train")
+    dataset = datasets.load_dataset(dataset_path, split="train")
     dataset = dataset.add_column("idx", list(range(len(dataset))))
 
     processed_dataset = dataset.map(

@@ -1,8 +1,11 @@
 """Check Mini-o3 imports and CUDA extensions without downloading any model."""
+import argparse
 import importlib
 import json
 import os
+import socket
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
@@ -11,6 +14,9 @@ import torch
 def main():
     root = Path(__file__).resolve().parents[1]
     cache = root / ".cache" / "minio3"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=cache / "environment-check.json")
+    args = parser.parse_args()
     assert Path(sys.prefix).resolve().is_relative_to(cache), sys.prefix
     assert sys.version_info[:2] == (3, 11), sys.version
     versions = {}
@@ -55,10 +61,13 @@ def main():
     report = {
         "python": sys.version.split()[0], "executable": sys.executable,
         "cuda_runtime": torch.version.cuda, "versions": versions, "gpus": devices,
-        "cache": str(cache), "ray_tmpdir": os.environ.get("RAY_TMPDIR"),
+        "cache": str(cache), "ray_tmpdir": os.environ.get("RAY_TMPDIR"), "hostname": socket.gethostname(),
         "status": "PASS",
     }
-    (cache / "environment-check.json").write_text(json.dumps(report, indent=2) + "\n")
+    with tempfile.NamedTemporaryFile(mode="w", dir=args.output.parent, delete=False) as stream:
+        json.dump(report, stream, indent=2)
+        stream.write("\n")
+    Path(stream.name).replace(args.output)
     print(json.dumps(report, indent=2))
 
 

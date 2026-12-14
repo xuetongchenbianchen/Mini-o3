@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: source scripts/activate_env.sh
 _minio3_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-export MINIO3_CACHE_ROOT="$_minio3_root/.cache/minio3"
+export MINIO3_CACHE_ROOT="$(realpath -m -- "$_minio3_root/.cache/minio3")"
 export UV_CACHE_DIR="$MINIO3_CACHE_ROOT/uv"
 export UV_PYTHON_INSTALL_DIR="$MINIO3_CACHE_ROOT/python"
 export UV_PYTHON_BIN_DIR="$MINIO3_CACHE_ROOT/bin"
@@ -30,26 +30,29 @@ export NO_PROXY="${NO_PROXY:+$NO_PROXY,}localhost,127.0.0.1,::1,169.254.169.254,
 export no_proxy="$NO_PROXY"
 mkdir -p "$TMPDIR" "$HF_DATASETS_CACHE" "$WANDB_DIR" "$XDG_CACHE_HOME"
 # A short symlink keeps Ray's Unix socket names below Linux's path limit.
-# Ray's actual files still reside in the project cache.
-_minio3_ray_link="/tmp/m3r-$(printf '%s' "$MINIO3_CACHE_ROOT" | cksum | cut -d ' ' -f 1)"
-mkdir -p "$MINIO3_CACHE_ROOT/ray"
+_minio3_ray_directory="$(realpath -m -- "${MINIO3_RAY_RUN_DIR:-$MINIO3_CACHE_ROOT/ray}")"
+_minio3_ray_link="/tmp/m3r-$(printf '%s' "$_minio3_ray_directory" | cksum | cut -d ' ' -f 1)"
+mkdir -p "$_minio3_ray_directory"
 if [[ ! -e "$_minio3_ray_link" && ! -L "$_minio3_ray_link" ]]; then
-    ln -s "$MINIO3_CACHE_ROOT/ray" "$_minio3_ray_link"
+    ln -s "$_minio3_ray_directory" "$_minio3_ray_link" 2>/dev/null || true
 fi
-if [[ "$(readlink -f -- "$_minio3_ray_link")" == "$MINIO3_CACHE_ROOT/ray" ]]; then
+if [[ "$(readlink -f -- "$_minio3_ray_link")" == "$_minio3_ray_directory" ]]; then
     export RAY_TMPDIR="$_minio3_ray_link"
 else
     echo "Ray temporary path is occupied: $_minio3_ray_link" >&2
-    unset _minio3_root _minio3_ray_link
+    unset _minio3_root _minio3_ray_link _minio3_ray_directory
     return 1 2>/dev/null || exit 1
 fi
-unset _minio3_ray_link
+unset _minio3_ray_link _minio3_ray_directory
 if [[ ! -f "$MINIO3_CACHE_ROOT/env/bin/activate" ]]; then
     echo "Mini-o3 environment is missing; run bash scripts/setup_env.sh" >&2
     unset _minio3_root
     return 1 2>/dev/null || exit 1
 fi
 source "$MINIO3_CACHE_ROOT/env/bin/activate"
+if [[ -r "$MINIO3_CACHE_ROOT/reward-api.env" ]]; then
+    source "$MINIO3_CACHE_ROOT/reward-api.env"
+fi
 case ":$PATH:" in
     *":$MINIO3_CACHE_ROOT/tools/bin:"*) ;;
     *) export PATH="$MINIO3_CACHE_ROOT/tools/bin:$PATH" ;;

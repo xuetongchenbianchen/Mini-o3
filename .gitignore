@@ -119,3 +119,15 @@ tests/e2e/toy_examples/deepspeed/synchronous/output.txt
 *.parquet
 images/
 logs/
+
+# Local Mini-o3 reproduction and experiment files
+/results/
+/experiment/
+/evaluation/
+/expriment.html
+/docs/sco-reproduction.md
+/requirements-sft.txt
+/scripts/select_acp_cluster.py
+/scripts/watch_acp_crop_credit.py
+/sft_configs/ds_z3_offload.json
+/verl/trainer/config/mini_o3_paper.yaml
