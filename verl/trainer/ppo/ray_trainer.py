@@ -42,6 +42,7 @@ from verl.trainer.ppo import core_algos
 from verl.trainer.constants import SYSTEM_PROMPT_MAP
 from verl.utils.seqlen_balancing import get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
+from verl.utils.checkpoint.rotation import CheckpointRotation
 from verl.utils.dataset.rl_dataset import RLHFDataset, collate_fn
 from verl.utils.dataset.multimodal_dataset import MultiModalDataset
 from torch.utils.data import RandomSampler, SequentialSampler
@@ -480,6 +481,7 @@ class RayPPOTrainer(object):
         self.tokenizer = tokenizer
         self.processor = processor
         self.config = config
+        self.checkpoint_rotation = None
         self.reward_fn = reward_fn
         self.val_reward_fn = val_reward_fn
         self.gpt_reward_fn = gpt_reward_fn
@@ -1153,8 +1155,10 @@ class RayPPOTrainer(object):
 
     def _save_checkpoint(self, completed_step=None):
         step = self.global_steps if completed_step is None else completed_step
-        local_global_step_folder = os.path.join(self.config.trainer.default_local_dir,
-                                                f'global_step_{step}')
+        if self.checkpoint_rotation is None:
+            local_global_step_folder = os.path.join(self.config.trainer.default_local_dir, f'global_step_{step}')
+        else:
+            local_global_step_folder = self.checkpoint_rotation.staging_path(step)
         actor_local_path = os.path.join(local_global_step_folder, 'actor')
 
         actor_remote_path = None if self.config.trainer.default_hdfs_dir is None else os.path.join(
@@ -1177,6 +1181,10 @@ class RayPPOTrainer(object):
         dataloader_local_path = os.path.join(local_global_step_folder, 'data.pt')
         dataloader_state_dict = self.train_dataloader.state_dict()
         torch.save(dataloader_state_dict, dataloader_local_path)
+
+        if self.checkpoint_rotation is not None:
+            self.checkpoint_rotation.publish(local_global_step_folder)
+            return
 
         # latest checkpointed iteration tracker (for atomic usage)
         local_latest_checkpointed_iteration = os.path.join(self.config.trainer.default_local_dir,
@@ -1201,6 +1209,8 @@ class RayPPOTrainer(object):
         # find global_step_folder
         if self.config.trainer.resume_mode == 'auto':
             if global_step_folder is None:
+                if self.config.trainer.get('require_resume_checkpoint', False):
+                    raise FileNotFoundError(f'No complete checkpoint found in {checkpoint_folder}')
                 print('Training from scratch')
                 return 0
         else:
@@ -1381,6 +1391,37 @@ class RayPPOTrainer(object):
 
 
     def fit(self):
+        keep_last = self.config.trainer.get('checkpoint_keep_last', 0)
+        if not keep_last:
+            return self._fit()
+
+        world_size = self.actor_rollout_wg.world_size
+        recipe = {key: OmegaConf.to_container(self.config[key], resolve=True)
+                  for key in ('algorithm', 'data', 'actor_rollout_ref', 'reward_model')}
+        recipe.update(world_size=world_size, total_training_steps=self.total_training_steps,
+                      image_root=os.environ.get('BASE_IMAGE_DIR'))
+
+        # Older recipes included the calibration path alongside the resolved epsilon.
+        legacy_recipe = None
+        legacy_calibration = self.config.trainer.get('legacy_crop_credit_calibration_file')
+        if (legacy_calibration and self.config.algorithm.adv_estimator == AdvantageEstimator.COUNTERCREDIT
+                and self.config.algorithm.crop_credit.get('calibration_file') is None):
+            legacy_recipe = deepcopy(recipe)
+            legacy_recipe['algorithm']['crop_credit']['calibration_file'] = legacy_calibration
+
+        self.checkpoint_rotation = CheckpointRotation(self.config.trainer.default_local_dir,
+                                                      world_size, keep_last, self.use_critic)
+        with self.checkpoint_rotation.open(recipe, allow_existing=self.config.trainer.resume_mode != 'disable',
+                                           legacy_recipe=legacy_recipe):
+            return self._fit()
+
+    def _final_validation(self, logger):
+        if self.val_reward_fn is not None:
+            val_metrics = self._validate()
+            pprint(f'Final validation metrics: {val_metrics}')
+            logger.log(data=val_metrics, step=self.global_steps)
+
+    def _fit(self):
         """
         The training loop of PPO.
         The driver process only need to call the compute functions of the worker group through RPC to construct the PPO dataflow.
@@ -1410,6 +1451,9 @@ class RayPPOTrainer(object):
 
         # we start from step 1
         self.global_steps += 1
+        if self.checkpoint_rotation is not None and self.global_steps >= self.total_training_steps:
+            self._final_validation(logger)
+            return
 
         batch = None
         num_prompt_in_batch = 0
@@ -1680,8 +1724,5 @@ class RayPPOTrainer(object):
                             (self.global_steps - 1) % self.config.trainer.save_freq != 0:
                         with _timer('save_checkpoint', timing_raw):
                             self._save_checkpoint(completed_step=self.global_steps - 1)
-                    if self.val_reward_fn is not None:
-                        val_metrics = self._validate()
-                        pprint(f'Final validation metrics: {val_metrics}')
-                        logger.log(data=val_metrics, step=self.global_steps)
+                    self._final_validation(logger)
                     return

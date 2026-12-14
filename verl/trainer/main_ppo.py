@@ -17,6 +17,8 @@ Note that we don't combine the main with ray_trainer as ray_trainer is used by o
 from verl.trainer.ppo.ray_trainer import RayPPOTrainer
 from verl.trainer.constants import SYSTEM_PROMPT_MAP
 
+import os
+
 import ray
 import hydra
 
@@ -28,8 +30,10 @@ def main(config):
 
 def run_ppo(config, compute_score=None):
     if not ray.is_initialized():
-        # this is for local ray cluster
-        ray.init(runtime_env={'env_vars': {'TOKENIZERS_PARALLELISM': 'true', 'NCCL_DEBUG': 'WARN'}})
+        env_vars = {'TOKENIZERS_PARALLELISM': 'true', 'NCCL_DEBUG': 'WARN'}
+        if 'BASE_IMAGE_DIR' in os.environ:
+            env_vars['BASE_IMAGE_DIR'] = os.environ['BASE_IMAGE_DIR']
+        ray.init(runtime_env={'env_vars': env_vars})
 
     ray.get(main_task.remote(config, compute_score))
 

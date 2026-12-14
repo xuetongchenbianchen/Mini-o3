@@ -27,6 +27,7 @@ from verl import DataProto
 from verl.utils import hf_processor
 from verl.trainer.ppo import core_algos
 from verl.workers.actor import BasePPOActor
+from verl.utils.fsdp_utils import load_fsdp_optimizer, offload_fsdp_optimizer
 from verl.utils.py_functional import append_to_dict
 from verl.utils.torch_functional import logprobs_from_logits, masked_mean
 from verl.utils.ulysses import ulysses_pad_and_slice_inputs, gather_outpus_and_unpad
@@ -45,11 +46,14 @@ class DataParallelPPOActor(BasePPOActor):
         config,
         actor_module: nn.Module,
         actor_optimizer: torch.optim.Optimizer = None,
+        *,
+        offload_optimizer: bool = False,
     ):
         """When optimizer is None, it is Reference Policy"""
         super().__init__(config)
         self.actor_module = actor_module
         self.actor_optimizer = actor_optimizer
+        self.offload_optimizer = offload_optimizer
         self.use_remove_padding = self.config.get('use_remove_padding', False)
         print(f'Actor use_remove_padding={self.use_remove_padding}')
         self.ulysses_sequence_parallel_size = self.config.ulysses_sequence_parallel_size
@@ -171,7 +175,18 @@ class DataParallelPPOActor(BasePPOActor):
             grad_norm = self.actor_module.clip_grad_norm_(max_norm=self.config.grad_clip)
         else:
             grad_norm = torch.nn.utils.clip_grad_norm_(self.actor_module.parameters(), max_norm=self.config.grad_clip)
-        self.actor_optimizer.step()
+
+        if self.offload_optimizer:
+            # Keep optimizer state on the CPU during forward and backward.
+            try:
+                load_fsdp_optimizer(self.actor_optimizer, device_id=torch.cuda.current_device())
+                self.actor_optimizer.step()
+            finally:
+                offload_fsdp_optimizer(self.actor_optimizer)
+                # Wait for the nonblocking copies before the CPU state can be read or reloaded.
+                torch.cuda.current_stream().synchronize()
+        else:
+            self.actor_optimizer.step()
         return grad_norm
 
     def compute_log_prob(self, data: DataProto) -> torch.Tensor:

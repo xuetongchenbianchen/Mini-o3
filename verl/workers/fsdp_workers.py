@@ -411,6 +411,7 @@ class ActorRolloutRefWorker(Worker):
                     import copy
                     gpt_extra_info = copy.deepcopy(extra_info)
                     gpt_extra_info['general_qa_reward_fn'] = self.config.data.get("gpt_general_qa_reward_fn", "general_qa_tool")
+                    gpt_extra_info['gpt_multiple_choice'] = self.config.data.get("gpt_multiple_choice", False)
 
                     # import pdb; pdb.set_trace()
 
@@ -542,7 +543,8 @@ class ActorRolloutRefWorker(Worker):
             self.config.actor.model_local_path = local_path
             self.actor = DataParallelPPOActor(config=self.config.actor,
                                               actor_module=self.actor_module_fsdp,
-                                              actor_optimizer=self.actor_optimizer)
+                                              actor_optimizer=self.actor_optimizer,
+                                              offload_optimizer=self._is_offload_optimizer)
 
         if self._is_rollout:
             self.rollout, self.rollout_sharding_manager = self._build_rollout()
@@ -582,8 +584,6 @@ class ActorRolloutRefWorker(Worker):
         assert self._is_actor
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.actor_module_fsdp)
-        if self._is_offload_optimizer:
-            load_fsdp_optimizer(optimizer=self.actor_optimizer, device_id=torch.cuda.current_device())
 
         data.batch = data.batch.cuda()
 
@@ -613,8 +613,6 @@ class ActorRolloutRefWorker(Worker):
 
         if self._is_offload_param:
             offload_fsdp_model_to_cpu(self.actor_module_fsdp)
-        if self._is_offload_optimizer:
-            offload_fsdp_optimizer(optimizer=self.actor_optimizer)
         torch.cuda.empty_cache()
         return output
 
@@ -694,8 +692,6 @@ class ActorRolloutRefWorker(Worker):
             output = DataProto.from_dict(tensors={'old_log_probs': output},
                                          meta_info={'temperature': self.config.rollout.temperature})
             data = data.union(output)
-            if self._is_offload_optimizer:
-                load_fsdp_optimizer(optimizer=self.actor_optimizer, device_id=torch.cuda.current_device())
             with Timer(name='update_policy', logger=None) as timer:
                 metrics = self.actor.update_policy(data=data)
             delta_time = timer.last
@@ -716,8 +712,6 @@ class ActorRolloutRefWorker(Worker):
 
         if self._is_offload_param:
             offload_fsdp_model_to_cpu(self.actor_module_fsdp)
-        if self._is_offload_optimizer:
-            offload_fsdp_optimizer(optimizer=self.actor_optimizer)
         # clear kv cache
         torch.cuda.empty_cache()
 
